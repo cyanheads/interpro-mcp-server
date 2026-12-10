@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-10 · ⚠️ Breaking
+
+Walk an entry’s taxonomy and trace annotations to source database releases.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-21
 
 Discover domain architectures from domain combinations and filter PDB structures by experimental method, resolution, or organism.

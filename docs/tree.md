@@ -1,6 +1,6 @@
 # interpro-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 15:53:46
+Generated on: 2026-12-10 16:11:57
 
 ```text
 interpro-mcp-server/
@@ -28,6 +28,7 @@ interpro-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
