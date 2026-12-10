@@ -551,7 +551,7 @@ describe('architecture discovery mode', () => {
         runToolContract(discovery, { ...input, cursor: second.page.nextCursor }),
       );
       expect(twin(result).page).toEqual({ total: 3, returned: 0, limit: 20, hasMore: false });
-      expect(text(result)).toContain('No proteins matched');
+      expect(text(result)).toContain('InterPro lists no further proteins');
       for (const [url] of fetch.mock.calls) {
         const parsed = new URL(url);
         expect(parsed.pathname).toBe(
@@ -2165,6 +2165,14 @@ describe('protein isoform maps', () => {
       'PF00870',
       '',
       `${longest}0`,
+      'sp||X',
+      'foo|P04637|X',
+      'sp|NOTANACC|X',
+      'sp|P04637|',
+      'sp|P04637|P53_HUMAN|MORE',
+      'sp|P04637-02|P53_HUMAN',
+      'sp|P04637|P53_HUMAN\r\nMEEPQSD',
+      'sp|P04637|P53_HUMAN\n>sp|P04637-2|P53_HUMAN',
     ]) {
       const result = await settle(runToolContract(map, { accession }));
       expect(result.structuredContent, accession).toMatchObject({ error: { code: -32602 } });
@@ -2179,17 +2187,61 @@ describe('protein isoform maps', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('advertises an accession pattern that admits every case the server accepts, without flags', () => {
+  it('maps a UniProt FASTA isoform header and continues it with the plain accession', async () => {
+    const fetch = network([Response.json(isoform), Response.json(isoform)]);
+    const first = await settle(
+      runToolContract(map, {
+        accession: '>sp|p04637-2|P53_HUMAN Isoform 2 of Cellular tumor antigen p53',
+        limit: 1,
+      }),
+    );
+    const output = twin(first);
+    expect(output.accession).toBe('P04637-2');
+    expect(output.matches).toEqual(sorted.slice(0, 1).map(row));
+    const { notice } = z.object({ notice: z.string() }).parse(first.structuredContent);
+    expect(notice).toContain('Extracted P04637-2 from the UniProt FASTA header.');
+    expect(text(first)).toContain(notice);
+    expect(text(first)).not.toContain('Isoform 2 of Cellular');
+    const resumed = await settle(
+      runToolContract(map, {
+        accession: 'P04637-2',
+        cursor: output.coverage.nextCursor,
+      }),
+    );
+    expect(twin(resumed).matches).toEqual(sorted.slice(1).map(row));
+    expect(text(resumed)).not.toContain('Extracted');
+    expect(requested(fetch, 0)).toEqual(requested(fetch, 1));
+  });
+
+  it('advertises an accession pattern that admits headers and preserves the plain accession bound', () => {
     const accession = z.toJSONSchema(map.input, { io: 'input' }).properties?.accession as {
       pattern: string;
-      maxLength: number;
     };
-    expect(accession.maxLength).toBe(100);
     // JSON Schema patterns carry no flags, so a client checks them exactly as written.
     const advertised = new RegExp(accession.pattern);
-    for (const valid of ['P04637', 'p04637', 'P04637-2', 'p04637-2', 'Q8WZ42-13', 'a0a024r1r8-1'])
+    const longest = `P04637-1${'0'.repeat(92)}`;
+    for (const valid of [
+      'P04637',
+      'p04637',
+      'P04637-2',
+      'p04637-2',
+      'Q8WZ42-13',
+      'a0a024r1r8-1',
+      longest,
+      `>sp|${longest}|P53_HUMAN description`,
+      'tr|a0a024r1r8|X_HUMAN',
+    ])
       expect(advertised.test(valid), valid).toBe(true);
-    for (const invalid of ['P04637-0', 'P04637-02', 'P04637-', 'P04637-2a', 'PF00870'])
+    for (const invalid of [
+      'P04637-0',
+      'P04637-02',
+      'P04637-',
+      'P04637-2a',
+      'PF00870',
+      `${longest}0`,
+      `sp|${longest}0|P53_HUMAN`,
+      'sp|P04637|P53_HUMAN\nSEQUENCE',
+    ])
       expect(advertised.test(invalid), invalid).toBe(false);
   });
 
@@ -3045,8 +3097,11 @@ describe('entry-scoped protein discovery', () => {
     const last = await settle(
       runToolContract(discovery, { accession: 'PF00870', cursor, limit: 50 }),
     );
-    expect(twin(last).page).toEqual({ total: 0, returned: 0, limit: 50, hasMore: false });
-    expect(text(last)).toContain('reviewedOnly=false');
+    expect(twin(last).page).toEqual({ returned: 0, limit: 50, hasMore: false });
+    expect(last.structuredContent).not.toHaveProperty('totalCount');
+    expect(text(last)).not.toContain('**0 total**');
+    expect(text(last)).toContain('InterPro lists no further proteins');
+    expect(text(last)).not.toContain('reviewedOnly=false');
     for (const changed of [{ taxonId: '10090' }, { reviewedOnly: false }, { accession: 'PF00069' }])
       failure(
         await settle(runToolContract(discovery, { accession: 'PF00870', ...changed, cursor })),
@@ -3485,7 +3540,8 @@ describe('proteome discovery selection', () => {
       runToolContract(discovery, { ...input, cursor: second.page.nextCursor }),
     );
     expect(twin(last).page).toEqual({ total: 3, returned: 0, limit: 20, hasMore: false });
-    expect(text(last)).toContain('still applies with proteomeId UP000000625');
+    expect(text(last)).toContain('InterPro lists no further proteins');
+    expect(text(last)).not.toContain('still applies with proteomeId');
     const urls = fetch.mock.calls.map(([url]) => new URL(url));
     expect(urls.map((url) => url.pathname)).toEqual(Array(3).fill(k12Path));
     expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, 'second', 'third']);
@@ -3761,7 +3817,7 @@ describe('all-organism discovery and empty-result guidance', () => {
       ).toMatchObject({ error: { code: -32602, data: { reason: 'invalid_arguments' } } });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
-  it('walks taxonId 1 to an empty past-end page whose notice offers only reviewedOnly=false', async () => {
+  it('walks taxonId 1 to an empty past-end page without widening guidance', async () => {
     const fetch = network([page([ordinary], '?cursor=second', 1), page([], null, 1)]);
     const first = twin(
       await settle(runToolContract(discovery, { accession: 'PF00870', taxonId: '1', limit: 1 })),
@@ -3775,44 +3831,72 @@ describe('all-organism discovery and empty-result guidance', () => {
     );
     expect(twin(last).page).toEqual({ total: 1, returned: 0, limit: 20, hasMore: false });
     const { notice } = last.structuredContent as { notice: string };
-    expect(notice).toBe(
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false; use interpro_get_entry to verify the accession.',
-    );
+    expect(notice).toBe('This continuation page is empty: InterPro lists no further proteins.');
     expect(text(last)).toContain(notice);
     const urls = fetch.mock.calls.map(([url]) => new URL(url));
     expect(urls.map((url) => url.pathname)).toEqual([rootPath, rootPath]);
     expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, 'second']);
   });
+
+  it('describes intermediate and terminal empty pages without restarting the selection', async () => {
+    const fetch = network([
+      page([ordinary], '?cursor=second', 1),
+      page([], '?cursor=third', 1),
+      page([], null, 1),
+    ]);
+    const input = { accession: 'PF00870', isFragment: true };
+    const first = twin(await settle(runToolContract(discovery, input)));
+    const middle = await settle(
+      runToolContract(discovery, { ...input, cursor: first.page.nextCursor }),
+    );
+    const last = await settle(
+      runToolContract(discovery, { ...input, cursor: twin(middle).page.nextCursor }),
+    );
+    expect(twin(middle).page).toMatchObject({ total: 1, returned: 0, hasMore: true });
+    expect(twin(last).page).toMatchObject({ total: 1, returned: 0, hasMore: false });
+    const noticeSchema = z.object({ notice: z.string() });
+    const middleNotice = noticeSchema.parse(middle.structuredContent).notice;
+    const lastNotice = noticeSchema.parse(last.structuredContent).notice;
+    expect(middleNotice).toContain('This continuation page is empty.');
+    expect(middleNotice).toContain('page.nextCursor');
+    expect(lastNotice).toContain('InterPro lists no further proteins');
+    expect(text(middle)).toContain(middleNotice);
+    expect(text(last)).toContain(lastNotice);
+    expect([middleNotice, lastNotice].join('\n')).not.toMatch(
+      /verify the accession|without isFragment|No proteins matched/,
+    );
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it.each([
     [
       'the default reviewed human selection',
       {},
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId; use interpro_get_entry to verify the accession.',
+      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId.',
     ],
     [
       'another taxon with reviewedOnly false',
       { taxonId: '10090', reviewedOnly: false },
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with taxonId 1 for all organisms or another taxonId; use interpro_get_entry to verify the accession.',
+      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with taxonId 1 for all organisms or another taxonId.',
     ],
     [
       'taxonId 1',
       { taxonId: '1' },
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false; use interpro_get_entry to verify the accession.',
+      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false.',
     ],
     [
       'taxonId 1 with reviewedOnly false',
       { taxonId: '1', reviewedOnly: false },
-      'No proteins matched the applied entry and selection. Use interpro_get_entry to verify the accession.',
+      'No proteins matched the applied entry and selection.',
     ],
     [
       'a fragment filter under taxonId 1 with reviewedOnly false',
       { taxonId: '1', reviewedOnly: false, isFragment: true },
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain without isFragment to include both fragment annotation groups; use interpro_get_entry to verify the accession.',
+      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain without isFragment to include both fragment annotation groups.',
     ],
     [
       'a fragment filter under the default selection',
       { isFragment: false },
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId, or without isFragment to include both fragment annotation groups; use interpro_get_entry to verify the accession.',
+      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId, or without isFragment to include both fragment annotation groups.',
     ],
   ])(
     'offers only the levers that can broaden %s, without architectureId',
@@ -3824,12 +3908,12 @@ describe('all-organism discovery and empty-result guidance', () => {
     [
       'under the default review status in Arabidopsis',
       { taxonId: '3702' },
-      `No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId; use interpro_get_entry to verify the accession. ${architectureClause}`,
+      `No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId. ${architectureClause}`,
     ],
     [
       'with no other lever left',
       { taxonId: '1', reviewedOnly: false },
-      `No proteins matched the applied entry and selection. Use interpro_get_entry to verify the accession. ${architectureClause}`,
+      `No proteins matched the applied entry and selection. ${architectureClause}`,
     ],
   ])(
     'names architectureId when its grouping returns nothing %s',
@@ -3843,17 +3927,17 @@ describe('all-organism discovery and empty-result guidance', () => {
     [
       'keeps the source-organism guidance under the default taxon, naming root 1',
       { proteomeId: 'UP000000625' },
-      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId; use interpro_get_entry to verify the accession. taxonId 9606 still applies with proteomeId UP000000625: set taxonId to protein.source_organism.taxId from interpro_get_protein_domains for a protein in that proteome, or an ancestor taxon such as 1, and confirm proteomeId against its protein.proteome.',
+      'No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false, or with taxonId 1 for all organisms or another taxonId. taxonId 9606 still applies with proteomeId UP000000625: set taxonId to protein.source_organism.taxId from interpro_get_protein_domains for a protein in that proteome, or an ancestor taxon such as 1, and confirm proteomeId against its protein.proteome. Omit proteomeId to search across proteomes.',
     ],
     [
       'points a proteome under taxonId 1 at the proteome alone',
       { taxonId: '1', proteomeId: 'UP000000625' },
-      "No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false; use interpro_get_entry to verify the accession. taxonId 1 covers every proteome's organism, so confirm proteomeId UP000000625 against protein.proteome from interpro_get_protein_domains for a protein in that proteome.",
+      "No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain with reviewedOnly=false. taxonId 1 covers every proteome's organism, so confirm proteomeId UP000000625 against protein.proteome from interpro_get_protein_domains for a protein in that proteome. Omit proteomeId to search across proteomes.",
     ],
     [
       'orders the architecture clause before the proteome clause',
       { taxonId: '1', reviewedOnly: false, architectureId, proteomeId: 'UP000000625' },
-      `No proteins matched the applied entry and selection. Use interpro_get_entry to verify the accession. ${architectureClause} taxonId 1 covers every proteome's organism, so confirm proteomeId UP000000625 against protein.proteome from interpro_get_protein_domains for a protein in that proteome.`,
+      `No proteins matched the applied entry and selection. ${architectureClause} taxonId 1 covers every proteome's organism, so confirm proteomeId UP000000625 against protein.proteome from interpro_get_protein_domains for a protein in that proteome. Omit proteomeId to search across proteomes.`,
     ],
   ])('%s', async (_label, selection, expected) => {
     expect(await emptyNotice({ accession: 'PF00005', ...selection })).toBe(expected);

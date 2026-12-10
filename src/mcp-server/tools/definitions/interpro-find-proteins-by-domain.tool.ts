@@ -207,7 +207,11 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       .describe(
         'Complete upstream protein records; architecture mode discloses unavailable details.',
       ),
-    page: PageSchema.describe('Page coverage and continuation.'),
+    page: PageSchema.extend({
+      total: PageSchema.shape.total
+        .optional()
+        .describe('Upstream total proteins for the selection, absent on a bodyless continuation.'),
+    }).describe('Page coverage and continuation.'),
     sourceUrl: z.string().describe('Official API source URL.'),
   }),
   enrichment: {
@@ -375,6 +379,7 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       },
     );
     const proteins = normalizeImages(response.data?.results ?? []);
+    const emptyContinuation = proteins.length === 0 && cursor !== undefined;
     if (cursor === undefined && proteins.length === 0) {
       await service.request(
         call,
@@ -419,8 +424,9 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
         );
     }
     const next = continuation(response.data?.next ?? null, new Set(cursor ? [cursor] : []));
+    const total = response.data?.count ?? (cursor === undefined ? 0 : undefined);
     const page = {
-      total: response.data?.count ?? 0,
+      ...(total !== undefined ? { total } : {}),
       returned: proteins.length,
       limit,
       hasMore: next !== undefined,
@@ -428,9 +434,15 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
         ? { nextCursor: encodeCursor('interpro_find_proteins_by_domain', query, next) }
         : {}),
     };
-    ctx.enrich.total(page.total);
+    if (total !== undefined) ctx.enrich.total(total);
     ctx.enrich.echo(JSON.stringify(query));
-    if (!proteins.length) {
+    if (emptyContinuation) {
+      notices.push(
+        next
+          ? 'This continuation page is empty. Repeat interpro_find_proteins_by_domain with the same arguments and cursor set to page.nextCursor to check the next page.'
+          : 'This continuation page is empty: InterPro lists no further proteins.',
+      );
+    } else if (!proteins.length) {
       // Offer only the selections that can still widen this call.
       const levers = [
         ...(query.reviewedOnly ? ['with reviewedOnly=false'] : []),
@@ -443,8 +455,8 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       ];
       notices.push(
         levers.length
-          ? `No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain ${levers.join(', or ')}; use interpro_get_entry to verify the accession.`
-          : 'No proteins matched the applied entry and selection. Use interpro_get_entry to verify the accession.',
+          ? `No proteins matched the applied entry and selection. Retry interpro_find_proteins_by_domain ${levers.join(', or ')}.`
+          : 'No proteins matched the applied entry and selection.',
       );
       if (query.architectureId)
         notices.push(
@@ -453,12 +465,15 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       if (query.proteomeId)
         notices.push(
           query.taxonId === ROOT_TAXON
-            ? `taxonId 1 covers every proteome's organism, so confirm proteomeId ${query.proteomeId} against protein.proteome from interpro_get_protein_domains for a protein in that proteome.`
-            : `taxonId ${query.taxonId} still applies with proteomeId ${query.proteomeId}: set taxonId to protein.source_organism.taxId from interpro_get_protein_domains for a protein in that proteome, or an ancestor taxon such as 1, and confirm proteomeId against its protein.proteome.`,
+            ? `taxonId 1 covers every proteome's organism, so confirm proteomeId ${query.proteomeId} against protein.proteome from interpro_get_protein_domains for a protein in that proteome. Omit proteomeId to search across proteomes.`
+            : `taxonId ${query.taxonId} still applies with proteomeId ${query.proteomeId}: set taxonId to protein.source_organism.taxId from interpro_get_protein_domains for a protein in that proteome, or an ancestor taxon such as 1, and confirm proteomeId against its protein.proteome. Omit proteomeId to search across proteomes.`,
         );
     }
     if (next) {
-      notices.push(pageGuidance('interpro_find_proteins_by_domain', 'proteins', limit, MAX_LIMIT));
+      if (!emptyContinuation)
+        notices.push(
+          pageGuidance('interpro_find_proteins_by_domain', 'proteins', limit, MAX_LIMIT),
+        );
       ctx.enrich.truncated({ shown: proteins.length, cap: limit, guidance: notices.join(' ') });
     } else if (notices.length) ctx.enrich.notice(notices.join(' '));
     return { query, proteins, page, sourceUrl: response.sourceUrl };

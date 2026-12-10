@@ -78,31 +78,42 @@ export const isAccession = (value: unknown): value is string =>
  */
 const UNIPROT_CANONICAL =
   '(?:[OPQopq][0-9][A-Za-z0-9]{3}[0-9]|[A-NR-Za-nr-z][0-9](?:[A-Za-z][A-Za-z0-9]{2}[0-9]){1,2})';
-/** Canonical UniProt accessions exclude isoform suffixes. */
-export const ProteinAccessionSchema = z
-  .string()
-  .trim()
-  .regex(new RegExp(`^${UNIPROT_CANONICAL}$`), {
-    error:
-      'Canonical UniProt accession required, such as P04637. Use interpro_get_protein_domains for an isoform such as P04637-2.',
-  })
-  .describe('Canonical six- or ten-character UniProt accession, without an isoform suffix.');
-const PROTEIN_OR_ISOFORM_MESSAGE =
-  'Expected a UniProt accession such as P04637, or an isoform such as P04637-2.';
+/** Advertise the header as a string and keep only the validated accession for the handler. */
+function proteinAccessionInput(pattern: string, error: string) {
+  return z
+    .string()
+    .trim()
+    .regex(
+      new RegExp(String.raw`^(?:${pattern}|>?(?:sp|tr)\|${pattern}\|[A-Za-z0-9_]+(?:[ \t].*)?)$`),
+      { error },
+    )
+    .transform((value) => {
+      const [, headerAccession] = value.split('|', 2);
+      const accession = (headerAccession ?? value).toUpperCase();
+      const notice =
+        headerAccession === undefined
+          ? undefined
+          : `Extracted ${accession} from the UniProt FASTA header.`;
+      return { accession, notice };
+    });
+}
+
+/** Canonical UniProt accessions exclude isoform suffixes, including inside headers. */
+export const ProteinAccessionSchema = proteinAccessionInput(
+  UNIPROT_CANONICAL,
+  'Canonical UniProt accession required, such as P04637. Use interpro_get_protein_domains for an isoform such as P04637-2.',
+).describe('Canonical six- or ten-character UniProt accession, without an isoform suffix.');
+
 /**
  * A canonical UniProt accession, or an isoform of one: the canonical accession, a hyphen, and a
- * positive isoform number without a leading zero. Bounded, so the anchored pattern stays linear.
+ * positive isoform number without a leading zero. The bound applies to the accession token.
  */
-export const ProteinOrIsoformAccessionSchema = z
-  .string()
-  .trim()
-  .max(100, { error: PROTEIN_OR_ISOFORM_MESSAGE, abort: true })
-  .regex(new RegExp(`^${UNIPROT_CANONICAL}(?:-[1-9][0-9]*)?$`), {
-    error: PROTEIN_OR_ISOFORM_MESSAGE,
-  })
-  .describe(
-    'UniProt accession: canonical, such as P04637, or an isoform, the canonical accession and a positive isoform number, such as P04637-2.',
-  );
+export const ProteinOrIsoformAccessionSchema = proteinAccessionInput(
+  `(?=[A-Za-z0-9-]{1,100}(?![A-Za-z0-9-]))${UNIPROT_CANONICAL}(?:-[1-9][0-9]*)?`,
+  'Expected a UniProt accession such as P04637, or an isoform such as P04637-2.',
+).describe(
+  'Canonical UniProt accession or isoform such as P04637-2, alone or in a single UniProt FASTA header such as >sp|P04637-2|P53_HUMAN.',
+);
 /** GO annotation returned by InterPro. */
 export const GoTermSchema = z
   .object({

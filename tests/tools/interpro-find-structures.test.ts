@@ -118,13 +118,51 @@ it('uses intersecting filters for both pages of an entry search', async () => {
   ]);
 });
 
-it('explains the canonical accession when a structure list receives an isoform', async () => {
-  const fetch = network([]);
-  const result = await call({ proteinAccession: 'P04637-2' });
-  expect(result.isError).toBe(true);
-  expect(message(result)).toContain('Canonical UniProt accession');
-  expect(text(result)).toContain('P04637');
-  expect(fetch).not.toHaveBeenCalled();
+it.each(['P04637-2', '>sp|P04637-2|P53_HUMAN Isoform 2'])(
+  'explains the canonical accession when a structure list receives %j',
+  async (proteinAccession) => {
+    const fetch = network([]);
+    const result = await call({ proteinAccession });
+    expect(result.isError).toBe(true);
+    expect(message(result)).toContain('Canonical UniProt accession');
+    expect(text(result)).toContain('P04637');
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ['sp|P04637|P53_HUMAN', 'P04637'],
+  ['>tr|a0a024r1r8|X_HUMAN', 'A0A024R1R8'],
+])('reads the canonical accession in %j', async (proteinAccession, accession) => {
+  const fetch = network([none(), Response.json({ metadata: { accession } })]);
+  const result = await call({ proteinAccession });
+  expect(twin(result).query).toEqual({ proteinAccession: accession });
+  expect(notice(result)).toContain(`Extracted ${accession} from the UniProt FASTA header.`);
+  expect(urls(fetch).map((url) => url.pathname)).toEqual([
+    `/interpro/api/structure/pdb/protein/uniprot/${accession}/`,
+    `/interpro/api/protein/uniprot/${accession}/`,
+  ]);
+});
+
+it('advertises and routes single UniProt FASTA headers with the existing cursor scope', async () => {
+  const schema = z.toJSONSchema(definition.input, { io: 'input' }) as Json;
+  const advertised = new RegExp(schema.properties.proteinAccession.pattern);
+  const row = fixture('proteinP04637Page1').results[0];
+  const fetch = network([Response.json(fixture('proteinP04637Page1')), only([row])]);
+  const header = '>sp|p04637|P53_HUMAN Cellular tumor antigen p53 OS=Homo sapiens';
+  expect(advertised.test(header)).toBe(true);
+  const first = await call({ proteinAccession: header });
+  const output = twin(first);
+  expect(output.query).toEqual({ proteinAccession: 'P04637' });
+  expect(output.chains).toEqual(lifted(fixture('proteinP04637Page1'), 'proteins'));
+  expect(notice(first)).toContain('Extracted P04637 from the UniProt FASTA header.');
+  expect(text(first)).toContain(notice(first));
+  expect(text(first)).not.toContain('Cellular tumor antigen');
+  const resumed = await call({ proteinAccession: 'P04637', cursor: output.page.nextCursor });
+  expect(twin(resumed).page.hasMore).toBe(false);
+  expect(notice(resumed)).not.toContain('Extracted');
+  expect(urls(fetch).map((url) => url.pathname)).toEqual([PROTEIN_ROUTE, PROTEIN_ROUTE]);
+  expect(urls(fetch)[1]?.searchParams.get('cursor')).toBeTruthy();
 });
 
 describe('structure filters', () => {

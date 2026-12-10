@@ -71,8 +71,7 @@ const EntryRowsSchema = EntryStructureRowSchema.transform(({ entries, ...row }) 
 }));
 const pdbId = z.string().describe('PDB ID of the structures row this chain record belongs to.');
 /** The canonical protein target: cursor scope, routes, missing record, and empty-page notice. */
-function proteinTarget(accession: string) {
-  const proteinAccession = accession.toUpperCase();
+function proteinTarget(proteinAccession: string) {
   return {
     query: { proteinAccession },
     path: ['protein', 'uniprot', proteinAccession],
@@ -106,7 +105,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
   auth: ['tool:interpro_find_structures:read'],
   input: z.object({
     proteinAccession: optionalString(ProteinAccessionSchema).describe(
-      'Canonical UniProt accession, such as P04637, whose PDB structures to list; set this or entryAccession, never both.',
+      'Canonical UniProt accession, such as P04637, alone or in a single UniProt FASTA header such as >sp|P04637|P53_HUMAN; set this or entryAccession, never both.',
     ),
     entryAccession: optionalString(AccessionSchema).describe(
       'InterPro or member-database entry accession, such as IPR011615 or PF00870, whose matched PDB structures to list; set this or proteinAccession, never both.',
@@ -303,7 +302,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     } = input;
     const target =
       proteinAccession !== undefined && entryAccession === undefined && sourceDatabase === undefined
-        ? proteinTarget(proteinAccession)
+        ? proteinTarget(proteinAccession.accession)
         : entryAccession !== undefined && proteinAccession === undefined
           ? entryTarget(entryAccession, sourceDatabase)
           : undefined;
@@ -327,6 +326,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     const limit = Math.min(input.limit, MAX_LIMIT);
     const notices =
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
+    if (proteinAccession?.notice) notices.push(proteinAccession.notice);
     const cursor = decodeCursor(input.cursor, OPERATION, query);
     const service = getInterproService();
     const call = service.begin(ctx);

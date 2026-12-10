@@ -353,7 +353,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     },
   ],
   async handler(input, ctx) {
-    const accession = input.accession.toUpperCase();
+    const { accession, notice: accessionNotice } = input.accession;
     /** The canonical accession an isoform belongs to; the accession itself when canonical. */
     const canonical = accession.replace(/-[0-9]+$/, '');
     const isoform = canonical !== accession;
@@ -640,6 +640,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     const { coverage } = output;
     const notices =
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
+    if (accessionNotice) notices.push(accessionNotice);
     if (coverage.nextCursor) {
       // Short of the limit, only the page read bound can have ended the segment.
       const reason =
