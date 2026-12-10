@@ -1,7 +1,7 @@
 <div align="center">
   <h1>@cyanheads/interpro-mcp-server</h1>
   <p><b>Search InterPro entries, map domains and functional sites onto UniProt proteins and PDB structures, find proteins by domain, and scan raw protein sequences via MCP. STDIO or Streamable HTTP.</b>
-  <div>11 Tools</div>
+  <div>12 Tools</div>
   </p>
 </div>
 
@@ -13,7 +13,7 @@
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/interpro-mcp-server/releases/latest/download/interpro-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=interpro-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvaW50ZXJwcm8tbWNwLXNlcnZlciJdfQ==) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22interpro-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Finterpro-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/interpro-mcp-server/releases/latest/download/interpro-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22interpro-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Finterpro-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Protein families, domains, repeats, and functional sites from [InterPro](https://www.ebi.ac.uk/interpro/) and the member databases it integrates (Pfam, PROSITE, SMART, CDD, PANTHER, and others), read through the keyless EMBL-EBI InterPro API. Search entries, read their full metadata, map a UniProt protein's or a PDB entry's chains to annotations with residue coordinates, list the PDB structures of a protein or entry, walk Pfam, CDD, and PIRSF clans, find architectures containing a combination of domains and the proteins that carry them, and scan a raw protein sequence. Runs over STDIO, Streamable HTTP, or the public hosted endpoint above, with no credentials to configure; starting new InterProScan jobs needs an operator-set contact email (see [Configuration](#configuration)).
+Protein families, domains, repeats, and functional sites from [InterPro](https://www.ebi.ac.uk/interpro/) and the member databases it integrates (Pfam, PROSITE, SMART, CDD, PANTHER, and others), read through the keyless EMBL-EBI InterPro API. Search entries, read their full metadata, walk their filtered taxonomy, map a UniProt protein's or a PDB entry's chains to annotations with residue coordinates, list the PDB structures of a protein or entry, walk Pfam, CDD, and PIRSF clans, find architectures containing a combination of domains and the proteins that carry them, and scan a raw protein sequence. Runs over STDIO, Streamable HTTP, or the public hosted endpoint above, with no credentials to configure; starting new InterProScan jobs needs an operator-set contact email (see [Configuration](#configuration)).
 
 ### Tools
 
@@ -37,8 +37,9 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 |:---|:---|
 | `interpro_search_entries` | Find InterPro entries by GO annotation, or InterPro entries and member signatures by accession or name, entry type, or integrating accession |
 | `interpro_get_entry` | Read one entry's description, hierarchy, member signatures, GO terms, literature, cross-references, clan membership, and coverage counters |
+| `interpro_get_entry_taxonomy` | Walk an entry's filtered taxonomy and read protein, proteome, and structure counts for each returned taxon |
 | `interpro_get_protein_domains` | Map a UniProt protein's or isoform's domains, families, repeats, and functional sites to sequence coordinates, optionally at one residue |
-| `interpro_get_clan` | Read a Pfam, CDD, or PIRSF set and page through its members, optionally with its relationship graph |
+| `interpro_get_clan` | Read a Pfam, CDD, or PIRSF set and page through its members, with optional member counters and relationship graph |
 | `interpro_find_architectures` | Find Pfam domain architectures containing a set of domains and obtain the ID for a protein search |
 | `interpro_find_proteins_by_domain` | Find UniProt proteins carrying an entry, defaulting to reviewed human proteins, optionally within one proteome |
 | `interpro_get_structure_domains` | Map signatures onto the protein chains of one PDB entry, in chain, author, and UniProt numbering |
@@ -69,9 +70,18 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 
 ---
 
+### `interpro_get_entry_taxonomy` <sub>tool</sub>
+
+- Pass an entry `accession`, optional `sourceDatabase`, and an NCBI `taxonId` string. Start with `"1"` at the root, then use a child row's `taxId` here or in `interpro_find_proteins_by_domain`.
+- Returns the requested `node` and immediate `children` in InterPro's filtered order. Each row carries `taxId` and any supplied `name`, `proteins`, `proteomes`, and `structures`, including zero counts. Filtered counts may differ from protein-list totals, and the filtered tree can omit taxa in the full taxonomy.
+- An empty `children` array means InterPro supplied an empty list. An omitted `children` field means the list is unavailable. If InterPro returns no filtered node or falls back to the root for a non-root request, the tool checks the entry and taxon. A missing selector returns `entry_not_found` or `taxon_not_found`. For a verified pair with no filtered node, the tool returns the requested identity and a notice, with counts and children omitted.
+
+---
+
 ### `interpro_get_protein_domains` <sub>tool</sub>
 
 - UniProt `accession`: canonical (`P04637`) or an isoform, the canonical accession and a positive isoform number (`P04637-2`); optional `residuePosition` (1-based, inclusive) keeps every match with a fragment covering it, with all of that match's fragments intact; `includeExtraFeatures` adds predicted features such as disorder and transmembrane regions
+- Also accepts one UniProt FASTA header line in `sp|ACC|NAME` or `tr|ACC|NAME` form with an optional leading `>` and an optional description separated by a space or tab. Use letters, digits, or underscores for the name and pass the header alone. The notice gives the extracted accession, and cursors work with either spelling of the same normalized accession.
 - `includeResidueAnnotations: true` adds `residueAnnotations`, the provider's functional rule annotations. A residue filter keeps each whole rule with any fragment covering the position, preserving descriptions, residue letters, locations, and provenance. Extra features and residue annotations are served for canonical accessions only; an isoform accession with either fails as `isoform_annotations_unavailable`
 - The first segment of a canonical protein that has isoforms lists their accessions in `isoforms`; pass one as `accession` to map that isoform, whose `protein` holds the isoform record and whose `url` is the canonical protein page. An isoform number InterPro does not hold fails as `isoform_not_found`
 - Maps arrive in segments of up to `limit` whole records (default 20; values above 200 are clamped with a notice): matches, requested extra features, then requested residue rules. Follow `coverage.nextCursor` until `hasMore` is `false`; `limit` may change between segments. The first segment carries protein metadata; an empty segment cannot establish that nothing is annotated. Residue annotations are omitted until their stage is reached, while `{}` means that stage returned no selected rules
@@ -84,6 +94,7 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 
 - `accession` for a Pfam (`CL0016`), CDD (`cl21453`), or PIRSF (`PIRSF000047`) set, with `sourceDatabase` (`pfam`, `cdd`, `pirsf`) inferred regardless of case: four digits after `CL` select Pfam and five select CDD; members page by `cursor`, with positive integer `limit` capped at 100 (default 20). Larger requests are clamped with a notice; `page.limit` reports the effective size
 - `includeRelationships: true` adds the relationship graph in slices of `relationshipLimit` items, counting nodes, then links (default 20; values above 5,000 are clamped with a notice); `relationshipsPage.nextOffset` goes back in as `relationshipOffset`. A `relationshipOffset` above 0 or any `relationshipLimit` needs `includeRelationships` set, and `relationshipsPage.limit` reports the effective slice size
+- `includeCounters: true` requests each member's `extra_fields.counters` and caps the member page at 10 with a clamp notice when needed. Counts come from the set listing and can differ from entry-detail counts. Keep the counter selection when following either the member cursor or a relationship continuation.
 - `includeThumbnail` works as on `interpro_get_entry`; a missing set is `clan_not_found`
 - Successive pages reuse the set detail while it is cached. Each request still fetches its own member page
 
@@ -94,6 +105,7 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 - Pass `domains` with one or more Pfam or InterPro accessions. `ordered` respects the supplied order, `exact` requires that exact order and composition, and `ignore` excludes architectures containing the named domains
 - Each architecture carries `ida_id`, the number of proteins in the group, and a representative protein with its domain coordinates. Pass `ida_id` as `architectureId` to `interpro_find_proteins_by_domain` together with a domain from that architecture
 - Follow `page.nextCursor` with the same selection. `limit` defaults to 20 and clamps at 200
+- When InterPro reports 10,000, `page.totalRelation: "gte"` marks `page.total` as a lower bound and the exact `totalCount` is omitted. The listing can continue beyond 10,000 rows. Use `page.hasMore` and `page.nextCursor` on every page. An upstream HTTP 204 continuation omits `page.total` and `totalCount` because InterPro supplies no count.
 
 ---
 
@@ -104,7 +116,7 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 - Optional `architectureId` accepts `ida_id` from `interpro_find_architectures` or `protein.ida_accession` from `interpro_get_protein_domains`: a 40-character hexadecimal identifier, normalized lowercase. Equality means the provider's Pfam architecture grouping, not equivalent function. Keep it unchanged when following cursors
 - Cursor-paged, positive integer `limit` capped at 50 (default 20); larger requests are clamped with a notice, and `page.limit` is the effective size. Ordinary results keep the protein summary, matched entry locations, taxon lineage, and native `extra_fields.is_fragment` annotation; missing or null status remains unknown. Architecture-filtered rows retain native `extra_fields.ida_id` when supplied and use `detailAvailability` to distinguish unavailable entry/taxon details from actual empty arrays
 - Optional `proteomeId` (`UP` plus nine digits, case-insensitive, canonicalized uppercase; for example `protein.proteome` from `interpro_get_protein_domains`) intersects one UniProt proteome with every other selection. `taxonId` still applies, including its `9606` default, and a proteome returns proteins only when `taxonId` is its organism or an ancestor. Echoed in `query`; keep it unchanged when following cursors. Rows then carry the upstream `proteomes` array, and architecture rows add `detailAvailability.proteomes`
-- An empty first page checks the entry, taxon and any supplied proteome. Missing selectors return `entry_not_found`, `taxon_not_found`, or `proteome_not_found`. Known selectors with no shared proteins return an empty page
+- An empty first page checks the entry, any non-root taxon, and any supplied proteome. Missing selectors return `entry_not_found`, `taxon_not_found`, or `proteome_not_found`. A verified empty intersection suggests only ways to broaden the applied selection. An empty continuation can follow pages with matches. An upstream HTTP 204 continuation omits `page.total` and `totalCount` because InterPro supplies no count. Check `page.hasMore` and follow `page.nextCursor` when present.
 
 ---
 
@@ -122,6 +134,7 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 ### `interpro_find_structures` <sub>tool</sub>
 
 - Set exactly one of `proteinAccession` (canonical UniProt) or `entryAccession` (InterPro or member signature, with `sourceDatabase` inferred from standard prefixes when omitted); anything else fails as `invalid_target`. Echoed in `query`
+- `proteinAccession` also accepts the single UniProt FASTA header form described for `interpro_get_protein_domains`. Use a canonical accession in the header. Isoforms receive the same canonical-accession recovery as a plain isoform input.
 - Filter either target with `experimentType` (`x-ray`, `nmr`, `em`) or `maxResolution` (inclusive upper bound in ångströms). A bound excludes structures with unknown resolution. An entry target also accepts an NCBI `taxonId`. Keep the filters when following a cursor
 - Pages of PDB structures in PDB ID order, cursor-continued: positive integer `limit` clamped to 50 (default 20), with a notice. Each `structures` row carries `metadata` (the PDB ID as `metadata.accession`, experiment type, and resolution, which is `null` where InterPro records none, as for NMR and some EM structures); its chain records are in `chains`, joined by `pdbId`
 - A protein target's chain records map chain positions to UniProt positions, and their `accession` and `source_database` can be `null`. An entry target's records hold the entry's match locations in chain numbering beside author `auth_start`/`auth_end` and in UniProt numbering, with `protein` `null` on unmapped chains, and each carries the chain's sequence, so entry pages can run to hundreds of kilobytes at a large `limit`
@@ -152,6 +165,7 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 
 - `topic` required: `databases`, `entry_types`, `accession_patterns`, `taxa`, or `release`. The first four are local and make no network call; `taxa` lists the taxonomy root `1` (all organisms) and common examples, not every taxon
 - `release` reads the current InterPro version, date, and per-database entry counts, and fails as `release_changed` if the two upstream responses disagree on the version
+- When the API root's `interpro-version` header and `databases.interpro.version` confirm the selected release and agree with any version headers on the required reads, `release.sources` lists each source slug with its supplied `version` and `releaseDate`. The root URL is added to `sourceUrls`. The optional root read has up to five seconds within the same 50-second call budget. If required requests are waiting or the root cannot confirm the release, the tool returns the release and counts with a notice explaining why source versions are unavailable.
 
 ## Features
 
@@ -220,8 +234,15 @@ The InterPro API is keyless. The server defines one optional variable, and these
 | `LOGS_DIR` | Directory for log files (Node.js only). | `<app-root>/logs` |
 | `STORAGE_PROVIDER_TYPE` | Storage backend: `in-memory`, `filesystem`, `supabase`, `cloudflare-kv/r2/d1`. | `in-memory` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
+| `MCP_USAGE_REPORTING` | Set to `true` to send daily tool-call counts, failure types, and latency summaries. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for the common framework overrides.
+
+### Usage reports
+
+Usage reports are **off by default**. Set `MCP_USAGE_REPORTING=true` to enable them. A `DO_NOT_TRACK` value other than `0`, `false`, `no`, or `off` keeps reports off.
+
+When enabled, the server sends tool-call counts, failure types, latency, server and runtime versions, OS, and CPU architecture once a day and at shutdown to `https://telemetry.cyanheads.com/v1/reports`. A keyed hash of a random ID identifies the install. Reports never include argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports)
 
 ## Running the server
 

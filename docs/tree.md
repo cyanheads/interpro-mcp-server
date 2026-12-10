@@ -1,6 +1,6 @@
 # interpro-mcp-server - Directory Structure
 
-Generated on: 2026-11-22 01:17:45
+Generated on: 2026-12-10 15:53:46
 
 ```text
 interpro-mcp-server/
@@ -155,6 +155,7 @@ interpro-mcp-server/
 │   │           ├── interpro-find-proteins-by-domain.tool.ts
 │   │           ├── interpro-find-structures.tool.ts
 │   │           ├── interpro-get-clan.tool.ts
+│   │           ├── interpro-get-entry-taxonomy.tool.ts
 │   │           ├── interpro-get-entry.tool.ts
 │   │           ├── interpro-get-protein-domains.tool.ts
 │   │           ├── interpro-get-scan-result.tool.ts
@@ -171,6 +172,7 @@ interpro-mcp-server/
 │   │   │   ├── interpro-service.ts
 │   │   │   ├── reference.ts
 │   │   │   ├── relationships.ts
+│   │   │   ├── release-sources.ts
 │   │   │   ├── routing.ts
 │   │   │   ├── schemas.ts
 │   │   │   ├── structure-schemas.ts
@@ -206,6 +208,7 @@ interpro-mcp-server/
 │       ├── contract-helpers.ts
 │       ├── interpro-architectures.test.ts
 │       ├── interpro-entries.test.ts
+│       ├── interpro-entry-taxonomy.test.ts
 │       ├── interpro-find-structures.test.ts
 │       ├── interpro-list-reference.tool.test.ts
 │       ├── interpro-proteins.test.ts
