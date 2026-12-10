@@ -25,6 +25,7 @@ import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
 const OPERATION = 'interpro_find_architectures';
 const MAX_LIMIT = 200;
+const COUNT_CEILING = 10_000;
 const DomainAccession = z
   .string()
   .trim()
@@ -113,12 +114,27 @@ export const interproFindArchitectures = tool(OPERATION, {
   output: z.object({
     query: Query.describe('Canonical applied architecture selection.'),
     architectures: z.array(Architecture).describe('Complete architecture rows in upstream order.'),
-    page: PageSchema.describe('Page coverage and continuation.'),
+    page: PageSchema.extend({
+      total: PageSchema.shape.total
+        .optional()
+        .describe(
+          'Upstream architecture count, a lower bound when totalRelation is gte and absent on a bodyless continuation.',
+        ),
+      totalRelation: z
+        .literal('gte')
+        .optional()
+        .describe('Present when the upstream count is a lower bound.'),
+    }).describe('Page coverage and continuation.'),
     sourceUrl: z.string().describe('Official API source URL.'),
   }),
   enrichment: {
     notice: z.string().optional().describe('Interpretation or continuation guidance.'),
-    totalCount: z.number().optional().describe('Upstream total matching architectures.'),
+    totalCount: z
+      .number()
+      .optional()
+      .describe(
+        'Exact upstream total matching architectures, omitted at the count ceiling or on a bodyless continuation.',
+      ),
     truncated: z.boolean().optional().describe('More architectures remain.'),
     shown: z.number().int().optional().describe('Architecture rows returned.'),
     cap: z.number().int().optional().describe('Effective page size after clamping.'),
@@ -187,8 +203,11 @@ export const interproFindArchitectures = tool(OPERATION, {
     );
     const architectures = response.data?.results ?? [];
     const next = continuation(response.data?.next ?? null, new Set(cursor ? [cursor] : []));
+    const total = response.data?.count ?? (cursor === undefined ? 0 : undefined);
+    const lowerBound = total === COUNT_CEILING;
     const page = {
-      total: response.data?.count ?? 0,
+      ...(total !== undefined ? { total } : {}),
+      ...(lowerBound ? { totalRelation: 'gte' as const } : {}),
       returned: architectures.length,
       limit,
       hasMore: next !== undefined,
@@ -196,7 +215,9 @@ export const interproFindArchitectures = tool(OPERATION, {
     };
     const notices =
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
-    ctx.enrich.total(page.total);
+    if (lowerBound)
+      notices.push('InterPro reports at least 10,000 architectures matching this selection.');
+    else if (total !== undefined) ctx.enrich.total(total);
     if (!architectures.length)
       notices.push(
         cursor

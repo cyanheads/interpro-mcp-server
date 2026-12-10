@@ -2,6 +2,7 @@
  * @fileoverview Architecture discovery with native rows, modifiers, and continuation fixtures.
  * @module tests/tools/interpro-architectures
  */
+import { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { failure, queuedFetch, settle, text, twin } from './contract-helpers.js';
@@ -62,6 +63,59 @@ beforeEach(async () => {
 afterEach(() => vi.useRealTimers());
 
 describe('architecture discovery', () => {
+  it('characterizes the exact count presentation and cursor bytes', async () => {
+    network([page([row], '?cursor=26%7Cfirst', 9999)]);
+    const result = await settle(runToolContract(architectures, { domains: ['PF00069'], limit: 1 }));
+    const output = twin(result);
+    expect(output.page).toEqual({
+      total: 9999,
+      returned: 1,
+      limit: 1,
+      hasMore: true,
+      nextCursor:
+        'eyJ2IjoxLCJvcGVyYXRpb24iOiJpbnRlcnByb19maW5kX2FyY2hpdGVjdHVyZXMiLCJzY29wZSI6IlwiejM2MVJPMUswRnlQbGtJc2NjTTNiZGhoS1E0VEt3d1pZeWdjUGVicE5nd1wiIiwidXBzdHJlYW1DdXJzb3IiOiIyNnxmaXJzdCJ9',
+    });
+    expect(result.structuredContent).toMatchObject({ totalCount: 9999 });
+    expect(text(result)).toContain('**9999 total**');
+  });
+
+  it('qualifies capped totals across initial, resumed, and terminal pages', async () => {
+    const fetch = network([
+      page([row], '?cursor=26%7Cfirst', 10000),
+      page([row], '?cursor=3%7Csecond', 10000),
+      page([row], null, 10000),
+    ]);
+    const input = { domains: ['PF00069'], limit: 201 };
+    const first = await settle(runToolContract(architectures, input));
+    const second = await settle(
+      runToolContract(architectures, { ...input, cursor: twin(first).page.nextCursor }),
+    );
+    const last = await settle(
+      runToolContract(architectures, { ...input, cursor: twin(second).page.nextCursor }),
+    );
+    for (const [index, result] of [first, second, last].entries()) {
+      expect(twin(result).page).toMatchObject({
+        total: 10000,
+        totalRelation: 'gte',
+        returned: 1,
+        limit: 200,
+        hasMore: index < 2,
+      });
+      expect(result.structuredContent).not.toHaveProperty('totalCount');
+      const { notice } = z.object({ notice: z.string() }).parse(result.structuredContent);
+      expect(notice).toContain('at least 10,000 architectures');
+      expect(text(result)).toContain(notice);
+      expect(text(result)).toContain('was clamped to 200');
+      expect(text(result)).not.toContain('**10000 total**');
+    }
+    expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get('cursor'))).toEqual([
+      null,
+      '26|first',
+      '3|second',
+    ]);
+    expect(twin(last).page).not.toHaveProperty('nextCursor');
+  });
+
   it('passes native IDs and complete representative coordinates to both surfaces', async () => {
     const fetch = network([page([row])]);
     const result = await settle(
@@ -191,6 +245,23 @@ describe('architecture discovery', () => {
       page_size: '200',
       ida_search: 'PF99999',
     });
+  });
+
+  it('reports no architectures on an initial 204 and an unknown total on a continuation 204', async () => {
+    const none = () => new Response(null, { status: 204 });
+    const fetch = network([none(), page([row], '?cursor=next', 10000), none()]);
+    const input = { domains: ['PF00069'] };
+    const empty = await settle(runToolContract(architectures, input));
+    expect(twin(empty).page).toEqual({ total: 0, returned: 0, limit: 20, hasMore: false });
+    expect(empty.structuredContent).toMatchObject({ totalCount: 0 });
+    const first = twin(await settle(runToolContract(architectures, input)));
+    const end = await settle(
+      runToolContract(architectures, { ...input, cursor: first.page.nextCursor }),
+    );
+    expect(twin(end).page).toEqual({ returned: 0, limit: 20, hasMore: false });
+    expect(end.structuredContent).not.toHaveProperty('totalCount');
+    expect(text(end)).not.toContain('**0 total**');
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it('continues a page with a long domain exclusion list', async () => {
