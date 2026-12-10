@@ -33,6 +33,8 @@ import {
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
 const MAX_LIMIT = 100;
+/** InterPro computes counters per member, making these pages more expensive. */
+const MAX_COUNTER_LIMIT = 10;
 const DEFAULT_RELATIONSHIP_LIMIT = 20;
 /** Below the ~1 MB-per-surface point, since the member page and any thumbnail share the reply. */
 const MAX_RELATIONSHIP_LIMIT = 5_000;
@@ -75,7 +77,7 @@ const RelationshipsPageSchema = z.object({
 export const interproGetClan = tool('interpro_get_clan', {
   title: 'InterPro clan metadata and members',
   description:
-    'Retrieve a Pfam, CDD, or PIRSF clan/set and a cursor page of member entries; optionally include its relationship graph, returned in slices of relationshipLimit nodes and links and paged with relationshipOffset.',
+    'Retrieve a Pfam, CDD, or PIRSF clan/set and a cursor page of member entries. Optionally include member counters and page the relationship graph with relationshipLimit and relationshipOffset.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:interpro_get_clan:read'],
   input: z.object({
@@ -113,16 +115,22 @@ export const interproGetClan = tool('interpro_get_clan', {
       .describe(
         'Include each Wikipedia thumbnail image, base64 data often tens of KB; defaults to false.',
       ),
+    includeCounters: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Request each member’s listing counters in extra_fields.counters when InterPro supplies them. Listing counts may differ from entry detail counts. Limits the member page to 10; defaults to false.',
+      ),
     limit: z
       .number()
       .int()
       .min(1)
       .default(20)
       .describe(
-        'Positive integer member page size; values above 100 are clamped to 100 with a notice; defaults to 20.',
+        'Positive integer member page size, clamped with a notice to 100 or to 10 when includeCounters is true; defaults to 20 before clamping.',
       ),
     cursor: optionalString(z.string().trim().max(4096)).describe(
-      'Opaque nextCursor with unchanged accession, sourceDatabase, and includeRelationships; limit, relationshipOffset, relationshipLimit, and includeThumbnail may change.',
+      'Opaque nextCursor with unchanged accession, sourceDatabase, includeRelationships, and includeCounters; limit, relationshipOffset, relationshipLimit, and includeThumbnail may change.',
     ),
   }),
   output: z.object({
@@ -137,7 +145,7 @@ export const interproGetClan = tool('interpro_get_clan', {
     ),
     members: z
       .array(MemberSchema.describe('Complete upstream member record.'))
-      .describe('Complete upstream member records.'),
+      .describe('Complete upstream member records, including any extra_fields.counters supplied.'),
     page: PageSchema.describe('Member continuation and total.'),
     url: z.string().describe('Canonical InterPro clan website URL.'),
     sourceUrl: z.string().describe('Official clan metadata API source URL.'),
@@ -156,7 +164,7 @@ export const interproGetClan = tool('interpro_get_clan', {
     effectiveQuery: z
       .string()
       .optional()
-      .describe('Applied canonical target, relationship, and thumbnail selection.'),
+      .describe('Applied canonical target, relationship, thumbnail, and counter selection.'),
   },
   errors: [
     {
@@ -231,7 +239,8 @@ export const interproGetClan = tool('interpro_get_clan', {
     ...UPSTREAM_ERRORS,
   ],
   async handler(input, ctx) {
-    const limit = Math.min(input.limit, MAX_LIMIT);
+    const maxLimit = input.includeCounters ? MAX_COUNTER_LIMIT : MAX_LIMIT;
+    const limit = Math.min(input.limit, maxLimit);
     if (!input.includeRelationships) {
       const paging = [
         ...(input.relationshipOffset > 0 ? [`relationshipOffset ${input.relationshipOffset}`] : []),
@@ -250,8 +259,13 @@ export const interproGetClan = tool('interpro_get_clan', {
       MAX_RELATIONSHIP_LIMIT,
     );
     const target = resolveClan(input.accession, input.sourceDatabase);
-    // includeThumbnail shapes only the clan metadata, so it stays out of the member cursor scope.
-    const scope = { ...target, includeRelationships: input.includeRelationships };
+    // Omit the disabled selection to keep existing member cursors valid.
+    const counterSelection = input.includeCounters ? { includeCounters: true } : {};
+    const scope = {
+      ...target,
+      includeRelationships: input.includeRelationships,
+      ...counterSelection,
+    };
     const cursor = decodeCursor(input.cursor, 'interpro_get_clan', scope);
     const service = getInterproService();
     const call = service.begin(ctx);
@@ -259,7 +273,7 @@ export const interproGetClan = tool('interpro_get_clan', {
     const response = await service.request(
       call,
       ['entry', target.sourceDatabase, 'set', target.sourceDatabase, target.accession],
-      { page_size: limit, cursor },
+      { page_size: limit, cursor, extra_fields: input.includeCounters ? 'counters' : undefined },
       listSchema(MemberSchema),
       { continuation: cursor !== undefined },
     );
@@ -316,6 +330,7 @@ export const interproGetClan = tool('interpro_get_clan', {
           relationshipOffset: nextOffset,
           relationshipLimit,
           limit,
+          ...counterSelection,
           ...(input.includeThumbnail ? { includeThumbnail: true } : {}),
           ...(input.cursor ? { cursor: input.cursor } : {}),
         };
@@ -328,7 +343,7 @@ export const interproGetClan = tool('interpro_get_clan', {
     if (!members.length)
       notices.push('This member page is empty; the clan metadata remains available.');
     if (next) {
-      notices.push(pageGuidance('interpro_get_clan', 'members', limit, MAX_LIMIT));
+      notices.push(pageGuidance('interpro_get_clan', 'members', limit, maxLimit));
       ctx.enrich.truncated({
         shown: members.length,
         cap: limit,

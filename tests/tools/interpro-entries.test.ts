@@ -1266,6 +1266,9 @@ describe('clan contracts', () => {
     ]);
     const first = await settle(runToolContract(interproGetClan, { accession: 'CL0016', limit: 1 }));
     const cursor = twin(first).page.nextCursor;
+    expect(cursor).toBe(
+      'eyJ2IjoxLCJvcGVyYXRpb24iOiJpbnRlcnByb19nZXRfY2xhbiIsInNjb3BlIjoie1wiYWNjZXNzaW9uXCI6XCJDTDAwMTZcIixcImluY2x1ZGVSZWxhdGlvbnNoaXBzXCI6ZmFsc2UsXCJzb3VyY2VEYXRhYmFzZVwiOlwicGZhbVwifSIsInVwc3RyZWFtQ3Vyc29yIjoibmV4dC1wYWdlIn0',
+    );
     const second = await settle(
       runToolContract(interproGetClan, { accession: 'CL0016', cursor, includeThumbnail: true }),
     );
@@ -1276,6 +1279,11 @@ describe('clan contracts', () => {
       page: { hasMore: false },
     });
     expect(text(second)).toContain('member page is empty');
+    expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.has('extra_fields'))).toEqual([
+      false,
+      false,
+      false,
+    ]);
     expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get('cursor'))).toEqual([
       null,
       null,
@@ -1299,6 +1307,132 @@ describe('clan contracts', () => {
     const result = await settle(runToolContract(interproGetClan, input));
     expect(twin(result).clan.relationships).toEqual(graph);
     expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it.each([
+    ['CL0023', 'pfam', 'PF00004', { proteins: 393769, structures: 964, sets: 1 }],
+    ['cl21453', 'cdd', 'cd00142', { proteins: 7, structures: 0, domain_architectures: 0 }],
+    ['PIRSF000047', 'pirsf', 'PIRSF500625', { proteins: 672, taxa: 611, proteomes: 609 }],
+  ])(
+    'opts in to full member counters for %s on every page',
+    async (accession, source, id, counters) => {
+      const withCounters = {
+        metadata: { ...summary, accession: id, source_database: source },
+        sets: [],
+        extra_fields: { counters: { ...counters, future: { nullCount: null } } },
+      };
+      const withoutCounters = { metadata: { ...summary, source_database: source }, sets: [] };
+      const fetch = network([
+        detail({ accession, source_database: source }),
+        list([withCounters, withoutCounters], '?cursor=members-2', 3),
+        list([withCounters], '?cursor=members-3', 3),
+        new Response(null, { status: 204 }),
+      ]);
+      const input = { accession, includeCounters: true };
+      const first = await settle(runToolContract(interproGetClan, { ...input, limit: 11 }));
+      const output = twin(first);
+      expect(output.members).toEqual([withCounters, withoutCounters]);
+      expect(output.page).toMatchObject({ limit: 10, hasMore: true });
+      expect(first.structuredContent).toMatchObject({
+        cap: 10,
+        notice: expect.stringContaining('Requested limit 11 was clamped to 10.'),
+      });
+      expect(text(first)).toContain('Requested limit 11 was clamped to 10.');
+      expect(text(first)).not.toContain('limit may rise');
+      for (const selection of [{}, { includeCounters: false }]) {
+        failure(
+          await settle(
+            runToolContract(interproGetClan, {
+              accession,
+              cursor: output.page.nextCursor,
+              ...selection,
+            }),
+          ),
+          'invalid_cursor',
+          interproGetClan,
+        );
+      }
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const second = await settle(
+        runToolContract(interproGetClan, { ...input, cursor: output.page.nextCursor, limit: 1 }),
+      );
+      const next = twin(second);
+      expect(next.members).toEqual([withCounters]);
+      expect(text(second)).toContain('limit may rise to 10 for larger pages');
+      const empty = await settle(
+        runToolContract(interproGetClan, { ...input, cursor: next.page.nextCursor }),
+      );
+      expect(twin(empty)).toMatchObject({ members: [], page: { hasMore: false, limit: 10 } });
+      expect(text(empty)).toContain('member page is empty');
+      expect(
+        fetch.mock.calls.slice(1).map(([url]) => {
+          const path = new URL(url);
+          expect(path.pathname).toBe(`/interpro/api/entry/${source}/set/${source}/${accession}/`);
+          return [...path.searchParams.entries()].sort();
+        }),
+      ).toEqual([
+        [
+          ['extra_fields', 'counters'],
+          ['page_size', '10'],
+        ],
+        [
+          ['cursor', 'members-2'],
+          ['extra_fields', 'counters'],
+          ['page_size', '1'],
+        ],
+        [
+          ['cursor', 'members-3'],
+          ['extra_fields', 'counters'],
+          ['page_size', '10'],
+        ],
+      ]);
+    },
+  );
+
+  it('resumes legacy cursors with counters omitted or explicitly disabled', async () => {
+    const fetch = network([
+      detail(clan),
+      list([], '?cursor=next-page', 1),
+      list([], '?cursor=next-page', 1),
+      list([]),
+      list([]),
+    ]);
+    const input = { accession: 'CL0016' };
+    const first = twin(await settle(runToolContract(interproGetClan, input)));
+    const cursor = first.page.nextCursor;
+    failure(
+      await settle(runToolContract(interproGetClan, { ...input, cursor, includeCounters: true })),
+      'invalid_cursor',
+      interproGetClan,
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const disabled = await settle(
+      runToolContract(interproGetClan, { ...input, includeCounters: false }),
+    );
+    expect(twin(disabled)).toEqual(first);
+    for (const selection of [{}, { includeCounters: false }]) {
+      const response = await settle(
+        runToolContract(interproGetClan, { ...input, cursor, ...selection }),
+      );
+      expect(twin(response).page).toEqual({ total: 0, returned: 0, limit: 20, hasMore: false });
+    }
+    expect(
+      fetch.mock.calls.slice(1).map(([url]) => new URL(url).searchParams.get('extra_fields')),
+    ).toEqual([null, null, null, null]);
+  });
+
+  it('rejects non-boolean counter selection before any upstream request', async () => {
+    const fetch = network([]);
+    const result = await settle(
+      runToolContract(interproGetClan, {
+        accession: 'CL0016',
+        includeCounters: [],
+      } as unknown as Parameters<typeof runToolContract<typeof interproGetClan>>[1]),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+    expect(text(result)).toContain('includeCounters');
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1534,13 +1668,20 @@ describe('clan contracts', () => {
     ).toEqual(['members-2', 'members-3']);
   });
 
-  it('defaults relationshipOffset to 0 in the advertised schema and the parsed input', () => {
+  it('advertises optional relationshipOffset and includeCounters with defaults', () => {
     const schema = z.toJSONSchema(interproGetClan.input, { io: 'input' });
     expect(schema).toMatchObject({
-      properties: { relationshipOffset: { default: 0, minimum: 0 } },
+      properties: {
+        relationshipOffset: { default: 0, minimum: 0 },
+        includeCounters: { type: 'boolean', default: false },
+      },
     });
     expect(schema.required ?? []).not.toContain('relationshipOffset');
-    expect(interproGetClan.input.parse({ accession: 'CL0016' }).relationshipOffset).toBe(0);
+    expect(schema.required ?? []).not.toContain('includeCounters');
+    expect(interproGetClan.input.parse({ accession: 'CL0016' })).toMatchObject({
+      relationshipOffset: 0,
+      includeCounters: false,
+    });
   });
 
   it.each([
@@ -2005,41 +2146,53 @@ describe('clan relationship slices', () => {
     expect(text(result)).toContain('no relationship nodes or links');
   });
 
-  it('keeps the member cursor independent of relationshipOffset', async () => {
-    const graph = syntheticGraph(1200, 2400);
-    const responses = [
-      detail({ ...clan, wikipedia: null, relationships: graph }),
-      list([member], '?cursor=members-2', 2),
-      list([member], null, 2),
-    ];
-    const fetch = network(responses);
-    const first = twin(
-      await settle(
+  it.each([false, true])(
+    'keeps the member cursor independent of relationshipOffset with includeCounters %s',
+    async (includeCounters) => {
+      const graph = syntheticGraph(1200, 2400);
+      const responses = [
+        detail({ ...clan, wikipedia: null, relationships: graph }),
+        list([member], '?cursor=members-2', 2),
+        list([member], null, 2),
+        list([member], null, 2),
+      ];
+      const fetch = network(responses);
+      const first = twin(
+        await settle(
+          runToolContract(interproGetClan, {
+            accession: 'CL0016',
+            includeCounters,
+            includeRelationships: true,
+            limit: 1,
+          }),
+        ),
+      );
+      expect(first.page).toMatchObject({ total: 2, returned: 1, limit: 1, hasMore: true });
+      const resumed = await settle(
         runToolContract(interproGetClan, {
           accession: 'CL0016',
+          includeCounters,
           includeRelationships: true,
-          limit: 1,
+          relationshipOffset: first.relationshipsPage.nextOffset,
+          cursor: first.page.nextCursor,
+          limit: 2,
         }),
-      ),
-    );
-    expect(first.page).toMatchObject({ total: 2, returned: 1, limit: 1, hasMore: true });
-    const resumed = await settle(
-      runToolContract(interproGetClan, {
-        accession: 'CL0016',
-        includeRelationships: true,
-        relationshipOffset: first.relationshipsPage.nextOffset,
-        cursor: first.page.nextCursor,
-        limit: 2,
-      }),
-    );
-    const output = twin(resumed);
-    expect(output.page).toEqual({ total: 2, returned: 1, limit: 2, hasMore: false });
-    expect(output.relationshipsPage.offset).toBe(first.relationshipsPage.nextOffset);
-    expect(new URL(fetch.mock.calls[2]?.[0] ?? '').searchParams.get('cursor')).toBe('members-2');
-    expect(nextCall((resumed.structuredContent as { notice: string }).notice).cursor).toBe(
-      first.page.nextCursor,
-    );
-  });
+      );
+      const output = twin(resumed);
+      expect(output.page).toEqual({ total: 2, returned: 1, limit: 2, hasMore: false });
+      expect(output.relationshipsPage.offset).toBe(first.relationshipsPage.nextOffset);
+      expect(new URL(fetch.mock.calls[2]?.[0] ?? '').searchParams.get('cursor')).toBe('members-2');
+      const follow = nextCall((resumed.structuredContent as { notice: string }).notice);
+      expect(follow.cursor).toBe(first.page.nextCursor);
+      expect(follow.includeCounters).toBe(includeCounters ? true : undefined);
+      const followed = twin(await settle(runToolContract(interproGetClan, follow)));
+      expect(followed.relationshipsPage.offset).toBe(output.relationshipsPage.nextOffset);
+      expect(followed.members).toEqual(output.members);
+      const followedQuery = new URL(fetch.mock.calls[3]?.[0] ?? '').searchParams;
+      expect(followedQuery.get('cursor')).toBe('members-2');
+      expect(followedQuery.get('extra_fields')).toBe(includeCounters ? 'counters' : null);
+    },
+  );
 
   it('holds relationshipLimit items however large the rest of the output is', async () => {
     const thumbnail = `/9j/${'Q'.repeat(120_000)}`;
