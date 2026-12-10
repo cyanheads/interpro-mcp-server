@@ -11,6 +11,7 @@ import {
   ReferenceTopicSchema,
   staticReference,
 } from '@/services/interpro/reference.js';
+import { ReleaseSourcesSchema } from '@/services/interpro/release-sources.js';
 import { JsonObjectSchema } from '@/services/interpro/schemas.js';
 
 /** Decode supported vocabulary or retrieve coherent current release counts. */
@@ -32,10 +33,14 @@ export const interproListReference = tool('interpro_list_reference', {
         version: z.string().describe('Greatest numeric release version.'),
         date: z.string().describe('Release date supplied by InterPro.'),
         databaseCounts: JsonObjectSchema.describe('Complete entry aggregate response.'),
+        sources: ReleaseSourcesSchema.optional(),
       })
       .optional()
       .describe('Current live release metadata when requested.'),
   }),
+  enrichment: {
+    notice: z.string().optional().describe('Why source database versions are unavailable.'),
+  },
   errors: [
     {
       reason: 'upstream_shape_invalid',
@@ -111,7 +116,8 @@ export const interproListReference = tool('interpro_list_reference', {
   ],
   async handler(input, ctx) {
     if (input.topic !== 'release') return { topic: input.topic, ...staticReference(input.topic) };
-    const { sourceUrls, ...release } = await getInterproService().release(ctx);
+    const { sourceUrls, notice, ...release } = await getInterproService().release(ctx);
+    if (notice) ctx.enrich.notice(notice);
     return { topic: input.topic, items: [], sourceUrls, release };
   },
   format: formatInterpro,

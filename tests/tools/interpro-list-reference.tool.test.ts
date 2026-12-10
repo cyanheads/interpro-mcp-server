@@ -18,7 +18,7 @@ describe('interpro_list_reference contract', () => {
 
   async function setup(responses: Response[] = []) {
     const { initInterproService } = await import('@/services/interpro/interpro-service.js');
-    const fetch = vi.fn(async () => {
+    const fetch = vi.fn(async (_url: string) => {
       const response = responses.shift();
       if (!response) throw new Error('Unexpected network operation');
       return response;
@@ -128,14 +128,37 @@ describe('interpro_list_reference contract', () => {
     const { definition, fetch } = await setup([
       Response.json({ '110.0': '2026-01-01' }),
       Response.json({ entries: { pfam: { entries: 99, nested: { unknown: null } } } }),
+      Response.json(
+        {
+          databases: {
+            interpro: { version: '110.0', releaseDate: '2026-01-01' },
+            pfam: { version: '39.0', releaseDate: null },
+            other: { version: null, releaseDate: 'other date' },
+            reactome: { version: null, releaseDate: null },
+          },
+        },
+        { headers: { 'interpro-version': '110.0' } },
+      ),
     ]);
     const pending = runToolContract(definition, { topic: 'release' });
     await vi.runAllTimersAsync();
     const result = await pending;
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
-      release: { databaseCounts: { entries: { pfam: { nested: { unknown: null } } } } },
+      release: {
+        databaseCounts: { entries: { pfam: { nested: { unknown: null } } } },
+        sources: {
+          interpro: { version: '110.0', releaseDate: '2026-01-01' },
+          pfam: { version: '39.0' },
+          other: { releaseDate: 'other date' },
+          reactome: {},
+        },
+      },
     });
+    expect(result.structuredContent).toHaveProperty(
+      'sourceUrls',
+      expect.arrayContaining(['https://www.ebi.ac.uk/interpro/api/']),
+    );
     const text = result.content
       .filter((block) => block.type === 'text')
       .map((block) => block.text)
@@ -143,8 +166,123 @@ describe('interpro_list_reference contract', () => {
     expect(JSON.parse(text.match(/`+json\n([\s\S]*?)\n`+/)?.[1] ?? '')).toEqual(
       result.structuredContent,
     );
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
+
+  it.each([
+    ['missing', () => new Response(null, { status: 204 })],
+    ['malformed', () => Response.json({ databases: { interpro: { version: 110 } } })],
+    ['rejected', () => new Response(null, { status: 403 })],
+    ['no root header', () => Response.json({ databases: { interpro: { version: '110.0' } } })],
+    [
+      'root header mismatch',
+      () =>
+        Response.json(
+          { databases: { interpro: { version: '110.0' } } },
+          { headers: { 'interpro-version': '111.0' } },
+        ),
+    ],
+    [
+      'root body mismatch',
+      () =>
+        Response.json(
+          { databases: { interpro: { version: '111.0' } } },
+          { headers: { 'interpro-version': '110.0' } },
+        ),
+    ],
+  ] as const)('retains the release and discloses %s source metadata', async (_name, root) => {
+    const { definition } = await setup([
+      Response.json({ '110.0': '2026-01-01' }),
+      Response.json({ entries: { pfam: 99 } }),
+      root(),
+    ]);
+    const pending = runToolContract(definition, { topic: 'release' });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toHaveProperty('release', {
+      version: '110.0',
+      date: '2026-01-01',
+      databaseCounts: { entries: { pfam: 99 } },
+    });
+    expect(result.structuredContent).toHaveProperty('sourceUrls', [
+      'https://www.ebi.ac.uk/interpro/api/utils/release/',
+      'https://www.ebi.ac.uk/interpro/api/entry/',
+    ]);
+    expect(result.structuredContent).toHaveProperty(
+      'notice',
+      expect.stringContaining('Source versions'),
+    );
+    expect(JSON.stringify(result.content)).toContain('Source versions are unavailable');
+  });
+
+  it('yields the next start to required reads already waiting for the pacer', async () => {
+    const release = () => Response.json({ '110.0': 'date' });
+    const counts = () => Response.json({ entries: {} });
+    const { definition, fetch } = await setup([
+      release(),
+      counts(),
+      release(),
+      counts(),
+      Response.json(
+        { databases: { interpro: { version: '110.0' } } },
+        { headers: { 'interpro-version': '110.0' } },
+      ),
+    ]);
+    const first = runToolContract(definition, { topic: 'release' });
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const second = runToolContract(definition, { topic: 'release' });
+    await vi.runAllTimersAsync();
+    const [contended, idle] = await Promise.all([first, second]);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      '/interpro/api/utils/release/',
+      '/interpro/api/entry/',
+      '/interpro/api/utils/release/',
+      '/interpro/api/entry/',
+      '/interpro/api/',
+    ]);
+    expect(contended.structuredContent).toMatchObject({
+      release: { version: '110.0', databaseCounts: { entries: {} } },
+      notice: expect.stringContaining('InterPro request queue is busy'),
+    });
+    expect(JSON.stringify(contended.content)).toContain('InterPro request queue is busy');
+    expect(idle.structuredContent).toMatchObject({
+      release: { sources: { interpro: { version: '110.0' } } },
+    });
+  });
+
+  it.each([true, false])(
+    'cancels a stalled source read (caller cancellation: %s)',
+    async (abort) => {
+      const controller = new AbortController();
+      const cancel = vi.fn();
+      const { definition, fetch } = await setup([
+        Response.json({ '110.0': 'date' }),
+        Response.json({ entries: {} }),
+        new Response(new ReadableStream({ cancel })),
+      ]);
+      const pending = runToolContract(
+        definition,
+        { topic: 'release' },
+        { context: { signal: controller.signal } },
+      );
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      if (abort) controller.abort(new Error('cancelled during source lookup'));
+      else await vi.advanceTimersByTimeAsync(5000);
+      const result = await pending;
+      if (abort) expect(result.structuredContent).toMatchObject({ error: { code: -32011 } });
+      else {
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          release: { version: '110.0' },
+          notice: expect.stringContaining('unavailable'),
+        });
+      }
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
 
   it('returns declared recovery with malformed upstream JSON on both error surfaces', async () => {
     const { definition } = await setup([new Response('{bad')]);

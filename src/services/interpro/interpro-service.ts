@@ -21,6 +21,7 @@ import {
   upstreamStatusError,
 } from './http-adapter.js';
 import { RelationshipGraphSchema } from './relationships.js';
+import { readReleaseSources } from './release-sources.js';
 import { apiUrl } from './routing.js';
 import { detailSchema, isAccession, JsonObjectSchema, JsonValueSchema } from './schemas.js';
 
@@ -28,12 +29,32 @@ import { detailSchema, isAccession, JsonObjectSchema, JsonValueSchema } from './
  * One request start per second toward EBI. Up to three run at once, so an uncached page that holds
  * its slot for half a minute does not shed every other call queued behind it.
  */
+const START_GAP_MS = 1000;
+let lastStartMs = -Infinity;
 const pacer = createPacer({
   name: 'interpro',
-  minStartGapMs: 1000,
+  minStartGapMs: START_GAP_MS,
   maxConcurrent: 3,
   maxQueueDepth: 20,
 });
+
+/** Wait outside the queue until this source could next admit an idle request. */
+async function waitForOptionalStart(signal: AbortSignal): Promise<void> {
+  const untilNextStartMs = lastStartMs + START_GAP_MS - Date.now();
+  if (untilNextStartMs <= 0) return;
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, untilNextStartMs);
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
 /**
  * Most one attempt may wait, further bounded by what remains of the call. InterPro computes an
  * uncached query against its own 30-second timeout and answers 408 when it expires; this lets that
@@ -104,6 +125,8 @@ const describeRecord = ({ reason, accession, sourceDatabase }: MissingRecord) =>
 export interface RequestOptions {
   readonly continuation?: boolean;
   readonly missing?: MissingRecord;
+  /** Best-effort enrichment may use a free start but never enter the required-read queue. */
+  readonly opportunistic?: boolean;
 }
 /** Validated response plus headers needed for release consistency. */
 export interface InterproResponse<T> {
@@ -156,12 +179,14 @@ export class InterproService {
     if (remaining <= 0) throw budgetExhausted();
     const sourceUrl = apiUrl(segments, query);
     return await withRetry(
-      async ({ signal }) =>
-        pacer.run(
+      async ({ signal }) => {
+        if (options.opportunistic) await waitForOptionalStart(signal);
+        return pacer.run(
           async () => {
             const remainingMs = call.deadline - performance.now();
             // A slot that opens at the deadline sends nothing.
             if (remainingMs <= 0) throw budgetExhausted();
+            lastStartMs = Date.now();
             const controller = new AbortController();
             /**
              * The attempt bound is armed only when it ends before the call does. Otherwise the
@@ -304,14 +329,20 @@ export class InterproService {
               clearTimeout(timer);
             }
           },
-          { signal, maxWaitMs: Math.max(0, Math.min(5000, call.deadline - performance.now())) },
-        ),
+          {
+            signal,
+            maxWaitMs: options.opportunistic
+              ? 0
+              : Math.max(0, Math.min(5000, call.deadline - performance.now())),
+          },
+        );
+      },
       {
         signal: call.ctx.signal,
         context: call.ctx,
         operation: 'interpro.request',
         deadlineMs: remaining,
-        maxRetries: 1,
+        maxRetries: options.opportunistic ? 0 : 1,
         baseDelayMs: 1000,
         maxDelayMs: 3000,
         isTransient,
@@ -380,19 +411,7 @@ export class InterproService {
       {},
       z.object({ entries: JsonObjectSchema }).catchall(JsonValueSchema),
     );
-    if (!releases.data || !counts.data || !Object.keys(releases.data).length)
-      throw serviceUnavailable('InterPro release metadata is missing.', {
-        reason: 'upstream_shape_invalid',
-        retryable: false,
-      });
-    const firstVersion = releases.headers.get('interpro-version');
-    const secondVersion = counts.headers.get('interpro-version');
-    if (firstVersion && secondVersion && firstVersion !== secondVersion)
-      throw serviceUnavailable('InterPro release changed between metadata responses.', {
-        reason: 'release_changed',
-        retryable: true,
-      });
-    const version = Object.keys(releases.data).sort((a, b) => {
+    const [latest] = Object.entries(releases.data ?? {}).sort(([a], [b]) => {
       const left = a.split('.').map(Number);
       const right = b.split('.').map(Number);
       for (let index = 0; index < Math.max(left.length, right.length); index++) {
@@ -400,17 +419,32 @@ export class InterproService {
         if (difference) return difference;
       }
       return 0;
-    })[0];
-    if (!version)
-      throw serviceUnavailable('InterPro release map has no version.', {
+    });
+    if (!latest || !counts.data)
+      throw serviceUnavailable('InterPro release metadata is missing.', {
         reason: 'upstream_shape_invalid',
         retryable: false,
       });
+    const [version, date] = latest;
+    const firstVersion = releases.headers.get('interpro-version');
+    const secondVersion = counts.headers.get('interpro-version');
+    if (firstVersion && secondVersion && firstVersion !== secondVersion)
+      throw serviceUnavailable('InterPro release changed between metadata responses.', {
+        reason: 'release_changed',
+        retryable: true,
+      });
+    const sourceInfo = await readReleaseSources(this, call, version, [firstVersion, secondVersion]);
     return {
       version,
-      date: releases.data[version] as string,
+      date,
       databaseCounts: counts.data,
-      sourceUrls: [releases.sourceUrl, counts.sourceUrl],
+      sourceUrls: [
+        releases.sourceUrl,
+        counts.sourceUrl,
+        ...(sourceInfo.sourceUrl ? [sourceInfo.sourceUrl] : []),
+      ],
+      ...(sourceInfo.sources && { sources: sourceInfo.sources }),
+      notice: sourceInfo.notice,
     };
   }
 }

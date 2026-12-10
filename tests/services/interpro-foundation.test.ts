@@ -548,13 +548,18 @@ describe('InterproService at the HTTP seam', () => {
     const { service, ctx, fetch } = await serviceFor([
       Response.json({ '9.0': 'old', '110.0': 'current', '99.2': 'older' }),
       Response.json(counts),
+      Response.json(
+        { databases: { interpro: { version: '110.0' } } },
+        { headers: { 'interpro-version': '110.0' } },
+      ),
     ]);
     expect(await settle(service.release(ctx))).toMatchObject({
       version: '110.0',
       date: 'current',
       databaseCounts: counts,
+      sources: { interpro: { version: '110.0' } },
     });
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it('fails a release that changes between the two operations', async () => {
