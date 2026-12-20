@@ -1,6 +1,6 @@
 # interpro-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 16:11:57
+Generated on: 2026-12-20 01:51:49
 
 ```text
 interpro-mcp-server/
@@ -168,9 +168,11 @@ interpro-mcp-server/
 │   │   ├── interpro/
 │   │   │   ├── cursors.ts
 │   │   │   ├── description-text.ts
+│   │   │   ├── fold-query.ts
 │   │   │   ├── format.ts
 │   │   │   ├── http-adapter.ts
 │   │   │   ├── interpro-service.ts
+│   │   │   ├── ranked-taxa.ts
 │   │   │   ├── reference.ts
 │   │   │   ├── relationships.ts
 │   │   │   ├── release-sources.ts
@@ -196,6 +198,7 @@ interpro-mcp-server/
 │   │   │       ├── iprscan6-calmodulin-variant.json
 │   │   │       ├── matches-batch.json
 │   │   │       └── sequences.json
+│   │   ├── fold-query.test.ts
 │   │   ├── interpro-description-text.test.ts
 │   │   ├── interpro-foundation.test.ts
 │   │   ├── interpro-http-adapter.test.ts
@@ -238,6 +241,7 @@ interpro-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
