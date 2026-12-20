@@ -56,6 +56,133 @@ beforeEach(async () => {
 afterEach(() => vi.useRealTimers());
 
 describe('entry search contracts', () => {
+  it.each([
+    [{ query: 'zinc  finger' }, 'alternate spelling'],
+    [{ sourceDatabase: 'pfam', integratedInto: 'IPR011615' }, 'IPR011615 remains unverified'],
+  ] as const)('keeps the literal page when the queue is busy for %j', async (input, advice) => {
+    const fetch = network([list([]), list([{ metadata: summary }])]);
+    const [empty, queued] = await settle(
+      Promise.all([
+        runToolContract(interproSearchEntries, input),
+        runToolContract(interproSearchEntries, { query: 'PF00870', sourceDatabase: 'pfam' }),
+      ]),
+    );
+    expect(twin(queued).entries).toEqual([summary]);
+    expect(twin(empty)).toMatchObject({ entries: [], query: input, page: { total: 0 } });
+    expect(empty.structuredContent).toMatchObject({ notice: expect.stringContaining(advice) });
+    expect(text(empty)).toContain(advice);
+    expect(text(empty)).not.toContain('Remove query');
+    expect(text(empty)).not.toContain('distinctive word');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    ['α'.repeat(61), null, 0],
+    ['P–loop', '?cursor=next', 1],
+    ['P–loop', null, 2],
+  ] as const)(
+    'skips an overlong spelling or ambiguous empty page (%s, %s, %i)',
+    async (query, next, total) => {
+      const fetch = network([list([], next, total)]);
+      const result = await settle(runToolContract(interproSearchEntries, { query }));
+      expect(twin(result).query.query).toBe(query);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('keeps phrase recovery after both spellings miss', async () => {
+    const fetch = network([list([]), list([])]);
+    const result = await settle(runToolContract(interproSearchEntries, { query: 'zinc  finger' }));
+    expect(twin(result).query.query).toBe('zinc finger');
+    expect(text(result)).toContain('one distinctive word');
+    expect(text(result)).toContain('normalized spelling');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('does not retry a spelling on a failed literal read', async () => {
+    const fetch = network([new Response(null, { status: 408 })]);
+    failure(
+      await settle(runToolContract(interproSearchEntries, { query: 'P–loop' })),
+      'upstream_timeout',
+      interproSearchEntries,
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('preserves literal prime hits and their continuation even on an empty last page', async () => {
+    const fetch = network([list([{ metadata: summary }], '?cursor=next'), list([])]);
+    const input = { query: '3′ End', sourceDatabase: 'panther' };
+    const first = twin(await settle(runToolContract(interproSearchEntries, input)));
+    expect(first.query).toEqual(input);
+    twin(
+      await settle(
+        runToolContract(interproSearchEntries, { ...input, cursor: first.page.nextCursor }),
+      ),
+    );
+    expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get('search'))).toEqual([
+      '3′ End',
+      '3′ End',
+    ]);
+  });
+
+  it('resumes a folded search with either spelling without another literal probe', async () => {
+    const fetch = network([
+      new Response(null, { status: 204 }),
+      list([{ metadata: summary }], '?cursor=more', 2),
+      list([]),
+      list([]),
+    ]);
+    const input = { query: 'P–loop', entryType: 'domain' };
+    const result = await settle(runToolContract(interproSearchEntries, input));
+    const first = twin(result);
+    expect(first.query.query).toBe('P-loop');
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: JSON.stringify(first.query),
+      notice: expect.stringContaining('normalized spelling'),
+    });
+    expect(text(result)).toContain('normalized spelling');
+    expect(new URL(first.sourceUrl).searchParams.get('search')).toBe('P-loop');
+    const cursor = first.page.nextCursor;
+    failure(
+      await settle(
+        runToolContract(interproSearchEntries, { ...input, cursor, entryType: 'family' }),
+      ),
+      'invalid_cursor',
+      interproSearchEntries,
+    );
+    for (const query of ['P–loop', 'P-loop']) {
+      const resumed = twin(
+        await settle(runToolContract(interproSearchEntries, { ...input, query, cursor })),
+      );
+      expect(resumed.query).toEqual(first.query);
+    }
+    expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get('search'))).toEqual([
+      'P–loop',
+      'P-loop',
+      'P-loop',
+      'P-loop',
+    ]);
+  });
+
+  it.each([204, 410, 200])(
+    'checks an empty integration against detail status %i',
+    async (status) => {
+      const fetch = network([list([]), new Response(null, { status })]);
+      const result = await settle(
+        runToolContract(interproSearchEntries, {
+          integratedInto: 'ipr999999',
+          sourceDatabase: 'pfam',
+        }),
+      );
+      if (status === 200) expect(twin(result).entries).toEqual([]);
+      else
+        failure(
+          result,
+          status === 204 ? 'entry_not_found' : 'entry_withdrawn',
+          interproSearchEntries,
+        );
+      expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+        '/interpro/api/entry/pfam/',
+        '/interpro/api/entry/interpro/IPR999999/',
+      ]);
+    },
+  );
   it.each([{ query: 'missing' }, { entryType: 'family' }, { query: 'PF00870' }] as const)(
     'preserves existing empty-search recovery for %j',
     async (input) => {
@@ -1332,12 +1459,12 @@ describe('clan contracts', () => {
       const first = await settle(runToolContract(interproGetClan, { ...input, limit: 11 }));
       const output = twin(first);
       expect(output.members).toEqual([withCounters, withoutCounters]);
-      expect(output.page).toMatchObject({ limit: 10, hasMore: true });
+      expect(output.page).toMatchObject({ limit: 5, hasMore: true });
       expect(first.structuredContent).toMatchObject({
-        cap: 10,
-        notice: expect.stringContaining('Requested limit 11 was clamped to 10.'),
+        cap: 5,
+        notice: expect.stringContaining('Requested limit 11 was clamped to 5.'),
       });
-      expect(text(first)).toContain('Requested limit 11 was clamped to 10.');
+      expect(text(first)).toContain('Requested limit 11 was clamped to 5.');
       expect(text(first)).not.toContain('limit may rise');
       for (const selection of [{}, { includeCounters: false }]) {
         failure(
@@ -1358,11 +1485,11 @@ describe('clan contracts', () => {
       );
       const next = twin(second);
       expect(next.members).toEqual([withCounters]);
-      expect(text(second)).toContain('limit may rise to 10 for larger pages');
+      expect(text(second)).toContain('limit may rise to 5 for larger pages');
       const empty = await settle(
         runToolContract(interproGetClan, { ...input, cursor: next.page.nextCursor }),
       );
-      expect(twin(empty)).toMatchObject({ members: [], page: { hasMore: false, limit: 10 } });
+      expect(twin(empty)).toMatchObject({ members: [], page: { hasMore: false, limit: 5 } });
       expect(text(empty)).toContain('member page is empty');
       expect(
         fetch.mock.calls.slice(1).map(([url]) => {
@@ -1373,7 +1500,7 @@ describe('clan contracts', () => {
       ).toEqual([
         [
           ['extra_fields', 'counters'],
-          ['page_size', '10'],
+          ['page_size', '5'],
         ],
         [
           ['cursor', 'members-2'],
@@ -1383,11 +1510,42 @@ describe('clan contracts', () => {
         [
           ['cursor', 'members-3'],
           ['extra_fields', 'counters'],
-          ['page_size', '10'],
+          ['page_size', '5'],
         ],
       ]);
     },
   );
+
+  it.each([
+    [true, 5, 408, 'Retry interpro_get_clan with limit 4.'],
+    [true, 1, 408, 'Restart interpro_get_clan without includeCounters or cursor.'],
+    [false, 5, 408, undefined],
+    [true, 5, 504, undefined],
+  ] as const)(
+    'scopes counter recovery to member reads (%s, %i, %i)',
+    async (includeCounters, limit, status, hint) => {
+      network([detail(clan), new Response(null, { status })]);
+      const result = await settle(
+        runToolContract(interproGetClan, { accession: 'CL0016', includeCounters, limit }),
+      );
+      if (!hint) return failure(result, 'upstream_timeout', interproGetClan);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'upstream_timeout', recovery: { hint } } },
+      });
+      expect(text(result)).toContain(hint);
+      expect(text(result)).not.toContain('after waiting');
+    },
+  );
+  it('keeps shared recovery for counter metadata timeouts', async () => {
+    network([new Response(null, { status: 408 })]);
+    failure(
+      await settle(
+        runToolContract(interproGetClan, { accession: 'CL0016', includeCounters: true }),
+      ),
+      'upstream_timeout',
+      interproGetClan,
+    );
+  });
 
   it('resumes legacy cursors with counters omitted or explicitly disabled', async () => {
     const fetch = network([

@@ -34,7 +34,7 @@ import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
 const MAX_LIMIT = 100;
 /** InterPro computes counters per member, making these pages more expensive. */
-const MAX_COUNTER_LIMIT = 10;
+const MAX_COUNTER_LIMIT = 5;
 const DEFAULT_RELATIONSHIP_LIMIT = 20;
 /** Below the ~1 MB-per-surface point, since the member page and any thumbnail share the reply. */
 const MAX_RELATIONSHIP_LIMIT = 5_000;
@@ -119,7 +119,7 @@ export const interproGetClan = tool('interpro_get_clan', {
       .boolean()
       .default(false)
       .describe(
-        'Request each member’s listing counters in extra_fields.counters when InterPro supplies them. Listing counts may differ from entry detail counts. Limits the member page to 10; defaults to false.',
+        `Request each member’s listing counters in extra_fields.counters when InterPro supplies them. Listing counts may differ from entry detail counts. Limits the member page to ${MAX_COUNTER_LIMIT}; defaults to false.`,
       ),
     limit: z
       .number()
@@ -127,7 +127,7 @@ export const interproGetClan = tool('interpro_get_clan', {
       .min(1)
       .default(20)
       .describe(
-        'Positive integer member page size, clamped with a notice to 100 or to 10 when includeCounters is true; defaults to 20 before clamping.',
+        `Positive integer member page size, clamped with a notice to 100 or to ${MAX_COUNTER_LIMIT} when includeCounters is true; defaults to 20 before clamping.`,
       ),
     cursor: optionalString(z.string().trim().max(4096)).describe(
       'Opaque nextCursor with unchanged accession, sourceDatabase, includeRelationships, and includeCounters; limit, relationshipOffset, relationshipLimit, and includeThumbnail may change.',
@@ -275,7 +275,17 @@ export const interproGetClan = tool('interpro_get_clan', {
       ['entry', target.sourceDatabase, 'set', target.sourceDatabase, target.accession],
       { page_size: limit, cursor, extra_fields: input.includeCounters ? 'counters' : undefined },
       listSchema(MemberSchema),
-      { continuation: cursor !== undefined },
+      {
+        continuation: cursor !== undefined,
+        ...(input.includeCounters
+          ? {
+              timeout408Hint:
+                limit === 1
+                  ? 'Restart interpro_get_clan without includeCounters or cursor.'
+                  : `Retry interpro_get_clan with limit ${limit - 1}.`,
+            }
+          : {}),
+      },
     );
     const thumbnails = projectWikipediaThumbnails(
       detail.metadata,

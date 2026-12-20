@@ -13,7 +13,12 @@ import {
   pageGuidance,
 } from '@/services/interpro/cursors.js';
 import { formatInterpro } from '@/services/interpro/format.js';
-import { getInterproService } from '@/services/interpro/interpro-service.js';
+import {
+  getInterproService,
+  type InterproCall,
+  type InterproService,
+  idleRead,
+} from '@/services/interpro/interpro-service.js';
 import {
   JsonObjectSchema,
   JsonValueSchema,
@@ -85,12 +90,58 @@ const Architecture = z
   .catchall(JsonValueSchema)
   .describe('Complete native architecture record.');
 const ArchitecturePageSchema = listSchema(Architecture);
+const PfamPageSchema = listSchema(JsonObjectSchema);
+
+/** Preserve the primary page only when the shared deadline cuts verification short. */
+async function checkSelectors(
+  service: InterproService,
+  primary: InterproCall,
+  query: z.infer<typeof Query>,
+) {
+  const notices: string[] = [];
+  const selectors = new Set([...query.domains, ...(query.ignore ?? [])]);
+  const integrations = new Set(query.domains.filter((id) => id.startsWith('IPR')));
+  const checks = await idleRead(primary, async (call) => {
+    for (const accession of selectors) {
+      if (!service.canStartBeforeDeadline(call)) break;
+      const sourceDatabase = accession.startsWith('PF') ? 'pfam' : 'interpro';
+      await service.confirm(call, ['entry', sourceDatabase, accession], {
+        reason: 'entry_not_found',
+        sourceDatabase,
+        accession,
+      });
+      selectors.delete(accession);
+    }
+    for (const accession of integrations) {
+      if (selectors.size || !service.canStartBeforeDeadline(call)) break;
+      const { data } = await service.request(
+        call,
+        ['entry', 'pfam'],
+        { integrated: accession, page_size: 1 },
+        PfamPageSchema,
+      );
+      if (!data || (data.count === 0 && !data.results.length && !data.next))
+        notices.push(`${accession} integrates no Pfam signature.`);
+      integrations.delete(accession);
+    }
+  });
+  if (selectors.size || integrations.size) {
+    notices.push(
+      checks.unavailable ?? 'Some checks could not finish before the deadline.',
+      'Check each listed accession with interpro_get_entry and inspect member_databases for Pfam signatures.',
+    );
+    if (selectors.size) notices.push(`Unverified accessions: ${[...selectors].join(', ')}.`);
+    if (integrations.size)
+      notices.push(`Unchecked Pfam integrations: ${[...integrations].join(', ')}.`);
+  }
+  return notices;
+}
 
 /** List one page of architecture rows without reading individual proteins. */
 export const interproFindArchitectures = tool(OPERATION, {
   title: 'Find domain architectures',
   description:
-    'List InterPro domain architectures containing the supplied Pfam or InterPro domains. Order and repeated domains are preserved; exact matching requires the given order and excludes extra domains. Pass an ida_id to interpro_find_proteins_by_domain as architectureId with one of the architecture’s domains as accession to list matching proteins.',
+    'List InterPro domain architectures containing the supplied Pfam or InterPro domains. Order and repeated domains are preserved; exact matching requires the given order and excludes extra domains. An empty first page checks required and excluded accessions and whether required InterPro entries integrate Pfam signatures. The notice names checks left unfinished by a busy queue or the call deadline. Pass an ida_id to interpro_find_proteins_by_domain as architectureId with one of the architecture’s domains as accession to list matching proteins.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:interpro_find_architectures:read'],
   input: z.object({
@@ -141,6 +192,15 @@ export const interproFindArchitectures = tool(OPERATION, {
   },
   errors: [
     {
+      reason: 'entry_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'An empty first page names an unknown required or excluded domain.',
+      retryable: false,
+      recovery:
+        'Call interpro_search_entries in the corresponding database for a current domain accession.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'entry_withdrawn',
       code: JsonRpcErrorCode.NotFound,
       when: 'InterPro reports HTTP 410 for the requested record.',
@@ -159,9 +219,10 @@ export const interproFindArchitectures = tool(OPERATION, {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'The shared fifty-second budget expires while fetching the architecture page.',
+      when: 'The shared fifty-second budget expires while fetching architectures or checking selectors.',
       retryable: true,
-      recovery: 'Repeat the same tool after waiting, with a smaller limit for a lighter page.',
+      recovery:
+        'Retry after waiting. For long selections, check individual accessions with interpro_get_entry. A smaller limit only reduces page size.',
       thrownBy: 'service',
     },
     {
@@ -187,8 +248,9 @@ export const interproFindArchitectures = tool(OPERATION, {
     const scope = createHash('sha256').update(cursorScope(query)).digest('base64url');
     const cursor = decodeCursor(input.cursor, OPERATION, scope);
     const service = getInterproService();
+    const call = service.begin(ctx);
     const response = await service.request(
-      service.begin(ctx),
+      call,
       ['entry'],
       {
         ida_search: query.domains.join(','),
@@ -215,6 +277,8 @@ export const interproFindArchitectures = tool(OPERATION, {
     };
     const notices =
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
+    if (!cursor && !next && !architectures.length && total === 0)
+      notices.push(...(await checkSelectors(service, call, query)));
     if (lowerBound)
       notices.push('InterPro reports at least 10,000 architectures matching this selection.');
     else if (total !== undefined) ctx.enrich.total(total);

@@ -10,8 +10,13 @@ import {
   encodeCursor,
   pageGuidance,
 } from '@/services/interpro/cursors.js';
+import { SearchQuerySchema, searchPage } from '@/services/interpro/fold-query.js';
 import { formatInterpro, normalizeImages } from '@/services/interpro/format.js';
-import { getInterproService } from '@/services/interpro/interpro-service.js';
+import {
+  getInterproService,
+  type InterproCall,
+  idleRead,
+} from '@/services/interpro/interpro-service.js';
 import { ENTRY_ROUTES } from '@/services/interpro/routing.js';
 import {
   defaultedString,
@@ -25,6 +30,7 @@ import {
 } from '@/services/interpro/schemas.js';
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
+const OPERATION = 'interpro_search_entries';
 const MAX_LIMIT = 100;
 const QuerySchema = z.object({
   sourceDatabase: SourceDatabaseSchema,
@@ -34,12 +40,12 @@ const QuerySchema = z.object({
   goCategory: z.enum(['P', 'F', 'C']).optional().describe('Applied GO category.'),
   integratedInto: z.string().optional().describe('Applied integrating InterPro accession.'),
 });
-const RowSchema = z
-  .object({ metadata: EntrySummarySchema.describe('Entry summary.') })
-  .catchall(JsonValueSchema);
+const EntryPageSchema = listSchema(
+  z.object({ metadata: EntrySummarySchema.describe('Entry summary.') }).catchall(JsonValueSchema),
+);
 
 /** Search or browse one database without per-record detail requests. */
-export const interproSearchEntries = tool('interpro_search_entries', {
+export const interproSearchEntries = tool(OPERATION, {
   title: 'Search InterPro entries',
   description:
     'Search InterPro entries and member signatures by a case-insensitive substring of the full name, short name, or accession, preserving word order and punctuation. Filter by entry type or GO annotation. GO filters require sourceDatabase interpro; integratedInto selects member signatures for an InterPro accession. Results are cursor-paged; use interpro_get_entry for full metadata.',
@@ -49,8 +55,8 @@ export const interproSearchEntries = tool('interpro_search_entries', {
     sourceDatabase: defaultedString(SourceDatabaseSchema.default('interpro')).describe(
       'Database to search; defaults to interpro.',
     ),
-    query: optionalString(z.string().trim().min(1).max(300)).describe(
-      'Case-insensitive substring of the full name, short name, or accession. Word order and punctuation matter. Descriptions are outside the search. Omit all filters to browse the database.',
+    query: optionalString(SearchQuerySchema).describe(
+      'Case-insensitive substring of the full name, short name, or accession. Word order and punctuation matter. After a literal miss, the tool may retry once with normalized quotes, dashes, whitespace and spelled-out Greek letters. Descriptions are outside the search. Omit all filters to browse the database.',
     ),
     entryType: optionalString(EntryTypeSchema).describe('Entry annotation type.'),
     goTerm: optionalString(
@@ -69,7 +75,9 @@ export const interproSearchEntries = tool('interpro_search_entries', {
         .string()
         .trim()
         .regex(/^IPR\d{6}$/i),
-    ).describe('Integrating InterPro accession; requires a member sourceDatabase.'),
+    ).describe(
+      'Integrating InterPro accession; requires a member sourceDatabase. An empty first page checks that the InterPro entry exists. A notice identifies unfinished checks.',
+    ),
     limit: z
       .number()
       .int()
@@ -133,6 +141,15 @@ export const interproSearchEntries = tool('interpro_search_entries', {
       thrownBy: 'service',
     },
     {
+      reason: 'entry_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'An empty search names a missing integratedInto entry.',
+      retryable: false,
+      recovery:
+        'Search interpro_search_entries in the interpro database for a current integratedInto accession.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'entry_withdrawn',
       code: JsonRpcErrorCode.NotFound,
       when: 'InterPro answers the search with HTTP 410, reporting a withdrawn record.',
@@ -144,7 +161,7 @@ export const interproSearchEntries = tool('interpro_search_entries', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'The shared fifty-second budget expires while the search page request is retried.',
+      when: 'The shared fifty-second budget expires during search or entry verification.',
       retryable: true,
       recovery:
         'Retry interpro_search_entries after waiting, with a smaller limit for a lighter page.',
@@ -182,23 +199,42 @@ export const interproSearchEntries = tool('interpro_search_entries', {
       ...(input.goCategory ? { goCategory: input.goCategory } : {}),
       ...(input.integratedInto ? { integratedInto: input.integratedInto.toUpperCase() } : {}),
     };
-    const cursor = decodeCursor(input.cursor, 'interpro_search_entries', query);
     const service = getInterproService();
-    const response = await service.request(
-      service.begin(ctx),
-      ['entry', query.sourceDatabase],
-      {
-        search: query.query,
-        type: query.entryType,
-        go_term: query.goTerm,
-        go_category: query.goCategory,
-        integrated: query.integratedInto,
-        page_size: limit,
-        cursor,
-      },
-      listSchema(RowSchema),
-      { continuation: cursor !== undefined },
-    );
+    const call = service.begin(ctx);
+    const read = (request: InterproCall, search: string | undefined, cursor: string | undefined) =>
+      service.request(
+        request,
+        ['entry', query.sourceDatabase],
+        {
+          search,
+          type: query.entryType,
+          go_term: query.goTerm,
+          go_category: query.goCategory,
+          integrated: query.integratedInto,
+          page_size: limit,
+          cursor,
+        },
+        EntryPageSchema,
+        { continuation: cursor !== undefined },
+      );
+    const cursorForBrowse = query.query ? undefined : decodeCursor(input.cursor, OPERATION, query);
+    const {
+      cursor,
+      response,
+      notice,
+      incomplete,
+      query: applied,
+    } = query.query
+      ? await searchPage(call, input.cursor, OPERATION, { ...query, query: query.query }, read)
+      : {
+          cursor: cursorForBrowse,
+          response: await read(call, undefined, cursorForBrowse),
+          incomplete: false,
+          notice: undefined,
+          query: undefined,
+        };
+    if (applied) query.query = applied;
+    if (notice) notices.push(notice);
     const entries = normalizeImages(response.data?.results.map((row) => row.metadata) ?? []);
     const next = continuation(response.data?.next ?? null, new Set(cursor ? [cursor] : []));
     const page = {
@@ -206,30 +242,45 @@ export const interproSearchEntries = tool('interpro_search_entries', {
       returned: entries.length,
       limit,
       hasMore: next !== undefined,
-      ...(next ? { nextCursor: encodeCursor('interpro_search_entries', query, next) } : {}),
+      ...(next ? { nextCursor: encodeCursor(OPERATION, query, next) } : {}),
     };
+    let unverified = false;
+    const accession = query.integratedInto;
+    if (!cursor && !next && !entries.length && page.total === 0 && accession) {
+      const check = await idleRead(call, (idle) =>
+        service.confirm(idle, ['entry', 'interpro', accession], {
+          reason: 'entry_not_found',
+          sourceDatabase: 'interpro',
+          accession,
+        }),
+      );
+      if (check.unavailable) {
+        unverified = true;
+        notices.push(
+          `${check.unavailable} ${accession} remains unverified. Check the accession with interpro_get_entry.`,
+        );
+      }
+    }
     ctx.enrich.total(page.total);
     ctx.enrich.echo(JSON.stringify(query));
-    if (!entries.length) {
+    if (!entries.length && !incomplete && !unverified) {
       const memberText =
         input.sourceDatabase === 'interpro' &&
-        input.query &&
-        ENTRY_ROUTES.some(
-          (route) => route.source !== 'interpro' && route.pattern.test(input.query ?? ''),
-        );
+        applied &&
+        ENTRY_ROUTES.some((route) => route.source !== 'interpro' && route.pattern.test(applied));
       notices.push(
         'No entries matched the applied filters. Remove query, entryType, goTerm, goCategory, or integratedInto filters that are present; call interpro_list_reference with topic databases to check sourceDatabase.' +
           (memberText
             ? ' Use interpro_get_entry with the accession to infer its member database.'
             : ''),
       );
-      if (page.total === 0 && query.query && /\s/.test(query.query))
+      if (page.total === 0 && applied && /\s/.test(applied))
         notices.push(
           'Retry with one distinctive word, such as p53, or match the entry name’s word order and punctuation.',
         );
     }
     if (next) {
-      notices.push(pageGuidance('interpro_search_entries', 'entries', limit, MAX_LIMIT));
+      notices.push(pageGuidance(OPERATION, 'entries', limit, MAX_LIMIT));
       ctx.enrich.truncated({ shown: entries.length, cap: limit, guidance: notices.join(' ') });
     } else if (notices.length) ctx.enrich.notice(notices.join(' '));
     return { query, entries, page, sourceUrl: response.sourceUrl };

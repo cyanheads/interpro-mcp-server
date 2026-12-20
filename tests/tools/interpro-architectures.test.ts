@@ -3,6 +3,7 @@
  * @module tests/tools/interpro-architectures
  */
 import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { failure, queuedFetch, settle, text, twin } from './contract-helpers.js';
@@ -52,6 +53,28 @@ function network(responses: Response[]) {
   return fetch;
 }
 
+function delayedNetwork(answer: (url: string) => [number, Response]) {
+  const aborted: string[] = [];
+  const fetch = vi.fn(
+    (url: string, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const [delayMs, response] = answer(url);
+        const timer = setTimeout(() => {
+          init.signal?.removeEventListener('abort', abort);
+          resolve(response);
+        }, delayMs);
+        function abort() {
+          clearTimeout(timer);
+          aborted.push(url);
+          reject(init.signal?.reason);
+        }
+        init.signal?.addEventListener('abort', abort, { once: true });
+      }),
+  );
+  init(fetch);
+  return { fetch, aborted };
+}
+
 beforeEach(async () => {
   vi.resetModules();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
@@ -63,6 +86,132 @@ beforeEach(async () => {
 afterEach(() => vi.useRealTimers());
 
 describe('architecture discovery', () => {
+  it('preserves upstream timeout on a selector check that did start', async () => {
+    const fetch = network([page([]), new Response(null, { status: 408 })]);
+    failure(
+      await settle(runToolContract(architectures, { domains: ['PF00069'] })),
+      'upstream_timeout',
+      architectures,
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('aborts a primary lookup that spends its remaining budget on a retry', async () => {
+    const { fetch, aborted } = delayedNetwork(() => [30_000, new Response(null, { status: 503 })]);
+    failure(
+      await settle(runToolContract(architectures, { domains: ['PF00069'] })),
+      'retry_deadline_exceeded',
+      architectures,
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(aborted).toEqual([
+      'https://www.ebi.ac.uk/interpro/api/entry/?ida_search=PF00069&page_size=20',
+    ]);
+  });
+  it('retains the empty page when the shared deadline interrupts a selector check', async () => {
+    const domains = Array.from({ length: 23 }, (_, i) => `IPR${100000 + i}`);
+    const { fetch, aborted } = delayedNetwork((url) =>
+      url.includes('ida_search') ? [16_133, page([])] : [1500, new Response()],
+    );
+    const result = await settle(runToolContract(architectures, { domains }));
+    expect(aborted).toEqual(['https://www.ebi.ac.uk/interpro/api/entry/interpro/IPR100022/']);
+    expect(fetch).toHaveBeenCalledTimes(24);
+    expect(twin(result).architectures).toEqual([]);
+    const notice = 'Unverified accessions: IPR100022.';
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(notice) });
+    expect(text(result)).toContain(notice);
+    expect(text(result)).toContain('Unchecked Pfam integrations: IPR100000, IPR100001');
+    expect(text(result)).not.toContain('integrates no Pfam signature');
+  });
+  it('preserves a selector failure whose retry would overrun the shared budget', async () => {
+    const { fetch } = delayedNetwork((url) =>
+      url.includes('ida_search')
+        ? [25_000, page([])]
+        : [24_999, new Response(null, { status: 503 })],
+    );
+    failure(
+      await settle(runToolContract(architectures, { domains: ['PF00069'] })),
+      'upstream_unavailable',
+      architectures,
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('propagates caller cancellation during verification', async () => {
+    const controller = new AbortController();
+    const { fetch, aborted } = delayedNetwork((url) =>
+      url.includes('ida_search') ? [0, page([])] : [2000, new Response()],
+    );
+    const pending = runToolContract(
+      architectures,
+      { domains: ['PF00069', 'PF00017'] },
+      { context: { signal: controller.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    controller.abort(new Error('Caller cancelled'));
+    const result = await settle(pending);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(text(result)).toMatch(/cancel/i);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(aborted).toEqual(['https://www.ebi.ac.uk/interpro/api/entry/pfam/PF00069/']);
+  });
+  it('keeps queued primary requests ahead of selector checks and reports skipped checks', async () => {
+    const fetch = network([page([]), page([row])]);
+    const [empty, queued] = await settle(
+      Promise.all([
+        runToolContract(architectures, { domains: ['IPR002117'] }),
+        runToolContract(architectures, { domains: ['PF00069'] }),
+      ]),
+    );
+    expect(twin(queued).architectures).toEqual([row]);
+    expect(twin(empty).architectures).toEqual([]);
+    expect(text(empty)).toContain('queue is busy');
+    expect(text(empty)).toContain('Unverified accessions: IPR002117.');
+    expect(empty.structuredContent).toMatchObject({
+      notice: expect.stringContaining('Unchecked Pfam integrations: IPR002117.'),
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('names selectors the pacer cannot start before the deadline', async () => {
+    const domains = Array.from({ length: 60 }, (_, i) => `PF${10000 + i}`);
+    const fetch = network([page([]), ...domains.map(() => new Response())]);
+    const result = await settle(runToolContract(architectures, { domains }));
+    expect(twin(result).page).toEqual({ total: 0, returned: 0, limit: 20, hasMore: false });
+    const notice =
+      'Unverified accessions: PF10049, PF10050, PF10051, PF10052, PF10053, PF10054, PF10055, PF10056, PF10057, PF10058, PF10059.';
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(notice) });
+    expect(text(result)).toContain(notice);
+    expect(fetch).toHaveBeenCalledTimes(50);
+    expect(performance.now()).toBe(49_000);
+  });
+  it('distinguishes unchecked Pfam integrations from confirmed missing integrations', async () => {
+    const domains = [
+      1, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 25, 26, 28, 30, 31, 32, 33, 34, 35,
+    ].map((id) => `IPR${String(id).padStart(6, '0')}`);
+    const fetch = network([
+      page([]),
+      ...domains.map(() => new Response()),
+      ...domains.map(() => page([])),
+    ]);
+    const result = await settle(runToolContract(architectures, { domains }));
+    expect(twin(result).architectures).toEqual([]);
+    const notice = 'Unchecked Pfam integrations: IPR000035.';
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(notice) });
+    expect(text(result)).toContain(notice);
+    expect(text(result)).toContain('IPR000034 integrates no Pfam signature');
+    expect(text(result)).not.toContain('IPR000035 integrates no Pfam signature');
+    expect(fetch).toHaveBeenCalledTimes(50);
+    expect(fetch.mock.calls.at(-1)?.[0]).toContain('/entry/pfam/?integrated=IPR000034&page_size=1');
+  });
+  it('reports a withdrawn selector after an empty architecture listing', async () => {
+    network([page([]), Response.json({ accession: 'IPR002117' }, { status: 410 })]);
+    failure(
+      await settle(runToolContract(architectures, { domains: ['IPR002117'] })),
+      'entry_withdrawn',
+      architectures,
+    );
+  });
   it('characterizes the exact count presentation and cursor bytes', async () => {
     network([page([row], '?cursor=26%7Cfirst', 9999)]);
     const result = await settle(runToolContract(architectures, { domains: ['PF00069'], limit: 1 }));
@@ -223,8 +372,57 @@ describe('architecture discovery', () => {
     }
   });
 
-  it('returns an empty success for a valid-shaped domain with no results', async () => {
-    const fetch = network([page([])]);
+  it('checks distinct selectors before interpreting missing integrations', async () => {
+    const fetch = network([
+      page([]),
+      new Response(),
+      new Response(),
+      new Response(null, { status: 204 }),
+    ]);
+    const result = await settle(
+      runToolContract(architectures, {
+        domains: ['IPR002117', 'PF07714', 'IPR002117'],
+        ignore: ['PF07714', 'PF99999'],
+      }),
+    );
+    failure(result, 'entry_not_found', architectures);
+    expect(text(result)).toContain('PF99999');
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      '/interpro/api/entry/',
+      '/interpro/api/entry/interpro/IPR002117/',
+      '/interpro/api/entry/pfam/PF07714/',
+      '/interpro/api/entry/pfam/PF99999/',
+    ]);
+  });
+  it.each([true, false])(
+    'reports no Pfam signature only after checking membership (%s)',
+    async (empty) => {
+      const fetch = network([
+        page([]),
+        new Response(),
+        new Response(),
+        empty
+          ? new Response(null, { status: 204 })
+          : page([{ metadata: { accession: 'PF00870' } }]),
+      ]);
+      const result = await settle(
+        runToolContract(architectures, {
+          domains: ['IPR002117', 'IPR002117'],
+          ignore: ['IPR000980'],
+        }),
+      );
+      expect(twin(result).architectures).toEqual([]);
+      const hint = empty
+        ? 'IPR002117 integrates no Pfam signature'
+        : 'InterPro found no architectures';
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(hint) });
+      expect(text(result)).toContain(hint);
+      expect(fetch.mock.calls).toHaveLength(4);
+      expect(fetch.mock.calls[3]?.[0]).toContain('/entry/pfam/?integrated=IPR002117&page_size=1');
+    },
+  );
+  it('returns an empty success for a verified domain with no results', async () => {
+    const fetch = network([page([]), new Response()]);
     const result = await settle(
       runToolContract(architectures, {
         domains: ['PF99999'],
@@ -249,7 +447,7 @@ describe('architecture discovery', () => {
 
   it('reports no architectures on an initial 204 and an unknown total on a continuation 204', async () => {
     const none = () => new Response(null, { status: 204 });
-    const fetch = network([none(), page([row], '?cursor=next', 10000), none()]);
+    const fetch = network([none(), new Response(), page([row], '?cursor=next', 10000), none()]);
     const input = { domains: ['PF00069'] };
     const empty = await settle(runToolContract(architectures, input));
     expect(twin(empty).page).toEqual({ total: 0, returned: 0, limit: 20, hasMore: false });
@@ -261,7 +459,7 @@ describe('architecture discovery', () => {
     expect(twin(end).page).toEqual({ returned: 0, limit: 20, hasMore: false });
     expect(end.structuredContent).not.toHaveProperty('totalCount');
     expect(text(end)).not.toContain('**0 total**');
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 
   it('continues a page with a long domain exclusion list', async () => {

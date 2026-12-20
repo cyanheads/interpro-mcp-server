@@ -90,6 +90,21 @@ export function decodeCursor(
     return upstreamCursor;
   });
 }
+/** Resume only the spelling that produced this cursor, with all other filters unchanged. */
+export function decodeSearchCursor(
+  token: string,
+  operation: string,
+  scope: { query: string },
+  alternative: string | undefined,
+) {
+  return open(token, operation, ({ scope: stored, upstreamCursor }) => {
+    if (upstreamCursor === undefined) throw new Error('Cursor carries no upstream continuation.');
+    if (stored === cursorScope(scope)) return { query: scope.query, cursor: upstreamCursor };
+    if (alternative && stored === cursorScope({ ...scope, query: alternative }))
+      return { query: alternative, cursor: upstreamCursor };
+    throw new Error('Cursor scope differs.');
+  });
+}
 /** Encode a tool-defined resumption point, for walks that can stop inside an upstream page. */
 export function encodePositionCursor(operation: string, scope: unknown, position: unknown): string {
   return seal(operation, scope, { position });
