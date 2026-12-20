@@ -15,8 +15,6 @@ import { getInterproService } from '@/services/interpro/interpro-service.js';
 import { resolveEntry } from '@/services/interpro/routing.js';
 import {
   AccessionSchema,
-  detailSchema,
-  JsonObjectSchema,
   JsonValueSchema,
   listSchema,
   optionalString,
@@ -352,10 +350,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     const rows = response.data?.results ?? [];
     // An unknown target and a target without structures both answer the first page with 204.
     if (!cursor && !rows.length) {
-      const detail = await service.request(call, target.path, {}, detailSchema(JsonObjectSchema), {
-        missing: target.missing,
-      });
-      sourceUrls.push(detail.sourceUrl);
+      sourceUrls.push(await service.confirm(call, target.path, target.missing));
     }
     const next = continuation(response.data?.next ?? null, new Set(cursor ? [cursor] : []));
     const structures = rows.map(({ row, records }) => ({

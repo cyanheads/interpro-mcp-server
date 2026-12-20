@@ -69,6 +69,32 @@ describe('InterPro HTTP adapter', () => {
     expect(req.end.mock.calls[0]).toEqual([]);
   });
 
+  it('closes a confirmation GET at 200 headers even if the body stalls', async () => {
+    const pending = interproHttpFetch('https://www.ebi.ac.uk/interpro/api/entry/pfam/PF00870/', {
+      confirm: true,
+    });
+    const incoming = response(200);
+    req.emit('response', incoming);
+    expect(incoming.destroy).toHaveBeenCalledOnce();
+    expect(req.destroy).toHaveBeenCalledOnce();
+    expect((await pending).body).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds a stalled InterPro 404 body from the arrival of headers', async () => {
+    const pending = interproHttpFetch('https://www.ebi.ac.uk/interpro/api/entry/', {}).catch(
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(3000);
+    const incoming = response(404);
+    req.emit('response', incoming);
+    incoming.emit('data', Buffer.from('{"Error":'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(incoming.destroy).toHaveBeenCalledOnce();
+    expect(await pending).toMatchObject({ data: { reason: 'upstream_timeout' } });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('collects a complete normal response and preserves headers', async () => {
     const pending = interproHttpFetch('https://www.ebi.ac.uk/interpro/api/entry/', {});
     const incoming = response(200, { 'retry-after': '3' });

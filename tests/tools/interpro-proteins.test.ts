@@ -2789,7 +2789,13 @@ describe('entry-scoped protein discovery', () => {
         metadata: protein,
         entries: [],
         taxa: [],
-        extra_fields: { is_fragment: status, unknown: { nested: [null, false] } },
+        extra_fields: {
+          is_fragment: status,
+          ...(status === null
+            ? {}
+            : { ida_id: status ? null : '4f840bed9d0bc4c3662b3105352c41b2cbc8f342' }),
+          unknown: { nested: [null, false] },
+        },
       }));
       const fetch = network([
         page([rows[0]], '?cursor=second', 3),
@@ -2836,9 +2842,9 @@ describe('entry-scoped protein discovery', () => {
       const urls = fetch.mock.calls.map(([url]) => new URL(url));
       expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, 'second', 'third']);
       expect(urls.map((url) => url.searchParams.get('extra_fields'))).toEqual([
-        'is_fragment',
-        'is_fragment',
-        'is_fragment',
+        'is_fragment,ida_id',
+        'is_fragment,ida_id',
+        'is_fragment,ida_id',
       ]);
       expect(urls.map((url) => url.searchParams.get('is_fragment'))).toEqual(
         Array(3).fill(isFragment === undefined ? null : String(isFragment)),
@@ -2939,7 +2945,8 @@ describe('entry-scoped protein discovery', () => {
       if (isFragment === undefined) expect(output.query).not.toHaveProperty('isFragment');
       else expect(output.query.isFragment).toBe(isFragment);
       const url = new URL(fetch.mock.calls[0]?.[0] ?? '');
-      expect(url.searchParams.get('extra_fields')).toBe('is_fragment');
+      expect(url.searchParams.get('extra_fields')).toBe('is_fragment,ida_id');
+      expect(url.searchParams.has('ida')).toBe(false);
       expect(url.searchParams.get('is_fragment')).toBe(
         isFragment === undefined ? null : String(isFragment),
       );
@@ -3297,7 +3304,11 @@ describe('proteome discovery selection', () => {
       unknown: null,
     },
   ];
-  const proteomeRow = { ...ordinary, proteomes, extra_fields: { is_fragment: false } };
+  const proteomeRow = {
+    ...ordinary,
+    proteomes,
+    extra_fields: { is_fragment: false, ida_id: '4f614fc9ce15593437544b3b1aa3f57cb28b3cf8' },
+  };
   const k12Path =
     '/interpro/api/protein/reviewed/entry/pfam/PF00005/taxonomy/uniprot/562/proteome/uniprot/UP000000625/';
   it.each(['UP000000625', 'up000000625', ' UP000000625 ', 'uP000000625'])(
@@ -3414,7 +3425,7 @@ describe('proteome discovery selection', () => {
       `/interpro/api/protein/${review}/entry/pfam/PF00005/taxonomy/uniprot/562/proteome/uniprot/UP000000558/`,
     );
     expect(url.searchParams.get('is_fragment')).toBe(fragment);
-    expect(url.searchParams.get('extra_fields')).toBe('is_fragment');
+    expect(url.searchParams.get('extra_fields')).toBe('is_fragment,ida_id');
   });
   it('names taxonId and the mapped source organism when the default taxon empties a proteome', async () => {
     const fetch = network([
@@ -3614,6 +3625,30 @@ describe('all-organism discovery and empty-result guidance', () => {
   const architectureId = '84c528dbbdaa1270d084df5d0895299a8e09904b';
   const architectureClause =
     'The architectureId grouping may not include this entry: omit architectureId, or take protein.ida_accession from interpro_get_protein_domains for a protein that carries the entry.';
+  it('cancels all three selector streams at headers after a transient 1040', async () => {
+    const cancel = vi.fn();
+    const fetch = network([
+      page([]),
+      Response.json({ Error: 1040 }, { status: 404 }),
+      ...Array.from({ length: 3 }, () => new Response(new ReadableStream({ cancel }))),
+    ]);
+    const result = await settle(
+      runToolContract(discovery, { accession: 'PF00870', proteomeId: 'UP000005640' }),
+    );
+    expect(twin(result).proteins).toEqual([]);
+    expect(text(result)).toContain('No proteins matched');
+    expect(cancel).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it('reports repeated 1040 outages on both surfaces instead of a missing selector', async () => {
+    const outage = () => Response.json({ Error: 1040 }, { status: 404 });
+    const fetch = network([page([]), outage(), outage()]);
+    const result = await settle(runToolContract(discovery, { accession: 'PF00870' }));
+    failure(result, 'upstream_unavailable', discovery);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps an empty intersection with valid selectors empty on both surfaces', async () => {
     const fetch = network([
       new Response(null, { status: 204 }),

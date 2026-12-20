@@ -24,6 +24,19 @@ export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
  * request first.
  */
 export const CALL_BUDGET_MS = 50_000;
+/** The small 404 envelope distinguishes a missing record from an InterPro outage. */
+export function boundNotFoundBody(expire: (error: McpError) => void) {
+  return setTimeout(
+    () =>
+      expire(
+        timeout('InterPro did not finish its 404 response within one second.', {
+          reason: 'upstream_timeout',
+          retryable: true,
+        }),
+      ),
+    1000,
+  );
+}
 /**
  * Rethrows withRetry's deadline (a `retry_deadline_exceeded` without `retryable`, which times one
  * request) as `budgetError`, the call-budget error the caller sees; other errors pass through.
@@ -41,7 +54,10 @@ export const toCallBudget = (
   throw error;
 };
 /** Fetch-compatible injection seam; callers supply the composed request signal. */
-export type InterproFetch = (url: string, init: RequestInit) => Promise<Response>;
+export type InterproFetch = (
+  url: string,
+  init: RequestInit & { readonly confirm?: boolean },
+) => Promise<Response>;
 /**
  * The documented path prefixes on the fixed origin: the InterPro API, the InterPro Matches API,
  * and the Job Dispatcher's InterProScan 6 service. The URL parser resolves dot segments first.
@@ -77,8 +93,10 @@ export const interproHttpFetch: InterproFetch = (url, init) =>
     signal?.throwIfAborted();
     let settled = false;
     let response: IncomingMessage | undefined;
+    let notFoundTimer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(notFoundTimer);
       signal?.removeEventListener('abort', abort);
     };
     const fail = (error: unknown) => {
@@ -179,7 +197,7 @@ export const interproHttpFetch: InterproFetch = (url, init) =>
         );
         return;
       }
-      if (status === 204) {
+      if (status === 204 || (init.confirm && status === 200)) {
         settled = true;
         cleanup();
         resolve(new Response(null, { status, headers }));
@@ -197,6 +215,8 @@ export const interproHttpFetch: InterproFetch = (url, init) =>
         );
         return;
       }
+      if (status === 404 && target.pathname.startsWith('/interpro/api/'))
+        notFoundTimer = boundNotFoundBody(fail);
       const chunks: Buffer[] = [];
       let bytes = 0;
       incoming.on('data', (chunk: Buffer) => {
@@ -240,7 +260,11 @@ export const interproHttpFetch: InterproFetch = (url, init) =>
  * Classify a non-OK upstream response: 5xx (except 501), 408, and 429 are retryable; any other
  * client status is reported as a non-retryable service failure, not a caller error.
  */
-export async function upstreamStatusError(response: Response, service: string): Promise<McpError> {
+export async function upstreamStatusError(
+  response: Response,
+  service: string,
+  timeout408Hint?: string,
+): Promise<McpError> {
   const status = response.status;
   const reason =
     status === 408 || status === 504
@@ -259,6 +283,7 @@ export async function upstreamStatusError(response: Response, service: string): 
         : undefined,
     data: {
       reason,
+      ...(status === 408 && timeout408Hint ? { recovery: { hint: timeout408Hint } } : {}),
       retryable: (status >= 500 && status !== 501) || status === 408 || status === 429,
     },
   });

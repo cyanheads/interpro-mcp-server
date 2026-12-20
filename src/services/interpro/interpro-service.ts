@@ -13,6 +13,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer, defaultIsTransient, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import {
+  boundNotFoundBody,
   CALL_BUDGET_MS,
   type InterproFetch,
   interproHttpFetch,
@@ -79,7 +80,24 @@ const budgetExhausted = (options?: ErrorOptions) =>
 export interface InterproCall {
   readonly ctx: Context;
   readonly deadline: number;
+  /** Secondary checks may use idle starts only. Preserve a failed attempt if its retry cannot run. */
+  readonly idleOnly?: true;
 }
+/** Keep an established primary page if follow-up work runs out of local capacity. */
+export async function idleRead<T>(call: InterproCall, read: (idle: InterproCall) => Promise<T>) {
+  try {
+    return { value: await read({ ...call, idleOnly: true }) } as const;
+  } catch (error) {
+    call.ctx.signal.throwIfAborted();
+    if (!(error instanceof McpError)) throw error;
+    if (error.data?.reason === 'pacer_shed')
+      return { unavailable: 'The InterPro queue is busy.' } as const;
+    if (error.data?.reason === 'retry_deadline_exceeded')
+      return { unavailable: 'The call deadline interrupted verification.' } as const;
+    throw error;
+  }
+}
+
 /** The record a request addresses, reported under `reason` when InterPro has no such record. */
 export interface MissingRecord {
   readonly accession: string;
@@ -127,6 +145,8 @@ export interface RequestOptions {
   readonly missing?: MissingRecord;
   /** Best-effort enrichment may use a free start but never enter the required-read queue. */
   readonly opportunistic?: boolean;
+  /** Recovery for expensive queries that hit InterPro's own computation limit. */
+  readonly timeout408Hint?: string;
 }
 /** Validated response plus headers needed for release consistency. */
 export interface InterproResponse<T> {
@@ -166,21 +186,50 @@ export class InterproService {
     return { ctx, deadline: performance.now() + CALL_BUDGET_MS };
   }
 
+  /** A necessary condition for a follow-up read, even with an otherwise idle queue. */
+  canStartBeforeDeadline(call: InterproCall): boolean {
+    call.ctx.signal.throwIfAborted();
+    const waitMs = Math.max(0, lastStartMs + START_GAP_MS - Date.now());
+    return performance.now() + waitMs < call.deadline;
+  }
+
+  /** Verify a selector without waiting for its detail body. Keep error bodies for classification. */
+  async confirm(
+    call: InterproCall,
+    segments: readonly string[],
+    missing: MissingRecord,
+  ): Promise<string> {
+    const result = await this.execute(call, segments, {}, null, { missing });
+    return result.sourceUrl;
+  }
+
   /** Fetch, classify, parse and validate one fixed-origin operation within a shared call. */
-  async request<T extends z.ZodType>(
+  request<T extends z.ZodType>(
     call: InterproCall,
     segments: readonly string[],
     query: Readonly<Record<string, string | number | boolean | undefined>>,
     schema: T,
     options: RequestOptions = {},
   ): Promise<InterproResponse<z.output<T>>> {
+    return this.execute(call, segments, query, schema, options);
+  }
+
+  private async execute<T extends z.ZodType>(
+    call: InterproCall,
+    segments: readonly string[],
+    query: Readonly<Record<string, string | number | boolean | undefined>>,
+    schema: T | null,
+    options: RequestOptions,
+  ): Promise<InterproResponse<z.output<T>>> {
     call.ctx.signal.throwIfAborted();
     const remaining = call.deadline - performance.now();
     if (remaining <= 0) throw budgetExhausted();
     const sourceUrl = apiUrl(segments, query);
+    const idleOnly = call.idleOnly || options.opportunistic;
+    let failedAttempt: McpError | undefined;
     return await withRetry(
       async ({ signal }) => {
-        if (options.opportunistic) await waitForOptionalStart(signal);
+        if (idleOnly) await waitForOptionalStart(signal);
         return pacer.run(
           async () => {
             const remainingMs = call.deadline - performance.now();
@@ -209,11 +258,31 @@ export class InterproService {
             const attemptSignal = AbortSignal.any([signal, controller.signal, call.ctx.signal]);
             try {
               const response = await this.fetch(sourceUrl, {
+                ...(schema === null && { confirm: true }),
                 signal: attemptSignal,
                 headers: { Accept: 'application/json', 'Accept-Encoding': 'identity' },
                 redirect: 'manual',
               });
               attemptSignal.throwIfAborted();
+              // InterPro also uses 404 for database outages, even on valid detail URLs.
+              if (response.status === 404) {
+                const notFoundTimer = boundNotFoundBody((error) => controller.abort(error));
+                const body = await readBody(response, attemptSignal).finally(() =>
+                  clearTimeout(notFoundTimer),
+                );
+                let payload: unknown;
+                try {
+                  payload = JSON.parse(body);
+                } catch (error) {
+                  if (!(error instanceof SyntaxError)) throw error;
+                }
+                if (z.object({ Error: z.literal(1040) }).safeParse(payload).success)
+                  throw serviceUnavailable('InterPro is temporarily unavailable.', {
+                    reason: 'upstream_unavailable',
+                    retryable: true,
+                    status: 404,
+                  });
+              }
               if ((response.status === 400 || response.status === 404) && options.continuation)
                 throw validationError('InterPro rejected the continuation cursor.', {
                   reason: 'invalid_cursor',
@@ -283,7 +352,21 @@ export class InterproService {
                   ...(missing ? { accession: missing.accession } : {}),
                 });
               }
-              if (!response.ok) throw await upstreamStatusError(response, 'InterPro');
+              if (!response.ok)
+                throw await upstreamStatusError(response, 'InterPro', options.timeout408Hint);
+              if (schema === null) {
+                // Cancellation closes the stream synchronously. Producer teardown can hang.
+                response.body?.cancel().catch(() => {
+                  call.ctx.log.debug('InterPro confirmation stream teardown failed.');
+                });
+                attemptSignal.throwIfAborted();
+                if (response.status !== 200)
+                  throw serviceUnavailable('InterPro returned an unexpected detail status.', {
+                    reason: 'upstream_shape_invalid',
+                    retryable: false,
+                  });
+                return { data: null, sourceUrl, headers: response.headers };
+              }
               const encoding = response.headers.get('content-encoding');
               if (encoding && encoding.toLowerCase() !== 'identity')
                 throw serviceUnavailable('InterPro returned an unexpected content encoding.', {
@@ -331,7 +414,7 @@ export class InterproService {
           },
           {
             signal,
-            maxWaitMs: options.opportunistic
+            maxWaitMs: idleOnly
               ? 0
               : Math.max(0, Math.min(5000, call.deadline - performance.now())),
           },
@@ -345,9 +428,22 @@ export class InterproService {
         maxRetries: options.opportunistic ? 0 : 1,
         baseDelayMs: 1000,
         maxDelayMs: 3000,
-        isTransient,
+        isTransient(error) {
+          const transient = isTransient(error);
+          if (call.idleOnly && transient && error instanceof McpError) failedAttempt = error;
+          return transient;
+        },
       },
-    ).catch((error) => toCallBudget(error, budgetExhausted));
+    ).catch((error) => {
+      call.ctx.signal.throwIfAborted();
+      if (
+        failedAttempt &&
+        error instanceof McpError &&
+        (error.data?.reason === 'pacer_shed' || error.data?.reason === 'retry_deadline_exceeded')
+      )
+        throw failedAttempt;
+      return toCallBudget(error, budgetExhausted);
+    });
   }
 
   /** Reuse validated clan details across pages while retaining independent cold reads. */

@@ -371,6 +371,91 @@ describe('InterproService at the HTTP seam', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['not found', '{"Error":"1040"}', '{"Error":1041}'])(
+    'keeps ordinary 404 detail failures terminal for %s',
+    async (body) => {
+      const { service, call, fetch } = await serviceFor([new Response(body, { status: 404 })]);
+      await expect(
+        settle(
+          service.request(call, ['entry', 'pfam', 'PF99999'], {}, z.object({}), {
+            missing: { reason: 'entry_not_found', accession: 'PF99999', sourceDatabase: 'pfam' },
+          }),
+        ),
+      ).rejects.toMatchObject({ data: { reason: 'entry_not_found', status: 404 } });
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    'recognizes 404 Error 1040 before missing or cursor (continuation %s)',
+    async (continuation) => {
+      const outage = () => Response.json({ Error: 1040 }, { status: 404 });
+      const { service, call, fetch } = await serviceFor([outage(), outage()]);
+      await expect(
+        settle(
+          service.request(call, ['entry', 'pfam', 'PF00870'], {}, z.object({}), {
+            continuation,
+            missing: { reason: 'entry_not_found', accession: 'PF00870', sourceDatabase: 'pfam' },
+          }),
+        ),
+      ).rejects.toMatchObject({
+        data: { reason: 'upstream_unavailable', retryable: true, status: 404 },
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('bounds a stalled injected 404 body before declaring a selector missing', async () => {
+    const cancel = vi.fn();
+    const { service, call, fetch } = await serviceFor([
+      new Response(new ReadableStream({ cancel }), { status: 404 }),
+    ]);
+    const result = timed(
+      service.confirm(call, ['entry', 'pfam', 'PF00870'], {
+        reason: 'entry_not_found',
+        accession: 'PF00870',
+        sourceDatabase: 'pfam',
+      }),
+    );
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({
+      at: 1000,
+      error: { data: { reason: 'upstream_timeout' } },
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('returns at headers even if injected stream teardown never settles', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const { service, call } = await serviceFor([new Response(new ReadableStream({ cancel }))]);
+    const notify = vi.fn();
+    const result = service
+      .confirm(call, ['entry', 'pfam', 'PF00870'], {
+        reason: 'entry_not_found',
+        accession: 'PF00870',
+        sourceDatabase: 'pfam',
+      })
+      .then(notify);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledWith('https://www.ebi.ac.uk/interpro/api/entry/pfam/PF00870/');
+    await result;
+  });
+
+  it('rejects a partial response instead of confirming a selector', async () => {
+    const { service, call } = await serviceFor([new Response(null, { status: 206 })]);
+    await expect(
+      settle(
+        service.confirm(call, ['entry', 'pfam', 'PF00870'], {
+          reason: 'entry_not_found',
+          accession: 'PF00870',
+          sourceDatabase: 'pfam',
+        }),
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'upstream_shape_invalid' } });
+  });
+
   it('distinguishes list 204 from detail absence without reading a body', async () => {
     const { service, call, fetch } = await serviceFor([
       new Response(null, { status: 204 }),

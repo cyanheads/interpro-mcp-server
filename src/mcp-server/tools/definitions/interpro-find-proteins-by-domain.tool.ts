@@ -16,8 +16,6 @@ import { resolveEntry } from '@/services/interpro/routing.js';
 import {
   AccessionSchema,
   defaultedString,
-  detailSchema,
-  JsonObjectSchema,
   JsonValueSchema,
   LocationSchema,
   listSchema,
@@ -31,7 +29,6 @@ import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 const MAX_LIMIT = 50;
 /** NCBI taxonomy root, the ancestor of every organism: as taxonId it selects all organisms. */
 const ROOT_TAXON = '1';
-const SelectorDetailSchema = detailSchema(JsonObjectSchema);
 const QuerySchema = z.object({
   accession: z.string().describe('Canonical entry accession.'),
   sourceDatabase: SourceDatabaseSchema,
@@ -74,7 +71,7 @@ const ProteinResultSchema = z
     }, 'A supplied is_fragment annotation must be boolean or null.')
       .optional()
       .describe(
-        'Native extra fields preserved verbatim. is_fragment is boolean when supplied, null or absent means unknown, and false means not annotated as a fragment rather than proof of a complete canonical sequence.',
+        'Native extra fields preserved verbatim. Pass a supplied ida_id as architectureId to select the same Pfam grouping. is_fragment is boolean when supplied, null or absent means unknown, and false means not annotated as a fragment rather than proof of a complete canonical sequence.',
       ),
     entries: z
       .array(
@@ -363,7 +360,7 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       {
         page_size: limit,
         cursor,
-        extra_fields: input.architectureId ? 'is_fragment,ida_id' : 'is_fragment',
+        extra_fields: 'is_fragment,ida_id',
         is_fragment: query.isFragment,
         ida: input.architectureId,
       },
@@ -381,47 +378,23 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
     const proteins = normalizeImages(response.data?.results ?? []);
     const emptyContinuation = proteins.length === 0 && cursor !== undefined;
     if (cursor === undefined && proteins.length === 0) {
-      await service.request(
-        call,
-        ['entry', query.sourceDatabase, query.accession],
-        {},
-        SelectorDetailSchema,
-        {
-          missing: {
-            reason: 'entry_not_found',
-            accession: query.accession,
-            sourceDatabase: query.sourceDatabase,
-          },
-        },
-      );
+      await service.confirm(call, ['entry', query.sourceDatabase, query.accession], {
+        reason: 'entry_not_found',
+        accession: query.accession,
+        sourceDatabase: query.sourceDatabase,
+      });
       if (query.taxonId !== ROOT_TAXON)
-        await service.request(
-          call,
-          ['taxonomy', 'uniprot', query.taxonId],
-          {},
-          SelectorDetailSchema,
-          {
-            missing: {
-              reason: 'taxon_not_found',
-              accession: query.taxonId,
-              sourceDatabase: 'uniprot',
-            },
-          },
-        );
+        await service.confirm(call, ['taxonomy', 'uniprot', query.taxonId], {
+          reason: 'taxon_not_found',
+          accession: query.taxonId,
+          sourceDatabase: 'uniprot',
+        });
       if (query.proteomeId)
-        await service.request(
-          call,
-          ['proteome', 'uniprot', query.proteomeId],
-          {},
-          SelectorDetailSchema,
-          {
-            missing: {
-              reason: 'proteome_not_found',
-              accession: query.proteomeId,
-              sourceDatabase: 'uniprot',
-            },
-          },
-        );
+        await service.confirm(call, ['proteome', 'uniprot', query.proteomeId], {
+          reason: 'proteome_not_found',
+          accession: query.proteomeId,
+          sourceDatabase: 'uniprot',
+        });
     }
     const next = continuation(response.data?.next ?? null, new Set(cursor ? [cursor] : []));
     const total = response.data?.count ?? (cursor === undefined ? 0 : undefined);

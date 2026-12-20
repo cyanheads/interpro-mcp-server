@@ -437,6 +437,16 @@ describe('protein target', () => {
     },
   );
 
+  it.each([{ proteinAccession: 'Q6GZX4' }, { entryAccession: 'PF00870' }])(
+    'confirms %j at headers without decoding the body',
+    async (input) => {
+      const fetch = network([none(), new Response('unused detail')]);
+      const result = await call(input);
+      expect(twin(result).sourceUrls).toEqual(urls(fetch).map((url) => url.href));
+      expect(text(result)).toContain('InterPro lists no PDB structure');
+    },
+  );
+
   it('reports a list 404 for the protein as protein_not_found with one request', async () => {
     const fetch = network([status(404)]);
     failure(await call({ proteinAccession: 'Z9ZZZ9' }), 'protein_not_found');
