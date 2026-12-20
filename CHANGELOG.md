@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-19
+
+Search an entry’s taxonomy by organism name or list taxa by rank. Empty first pages now distinguish missing accessions from valid searches with no matches and flag unfinished checks.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-10 · ⚠️ Breaking
 
 Walk an entry’s taxonomy and trace annotations to source database releases.
