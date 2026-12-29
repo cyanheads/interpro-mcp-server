@@ -89,7 +89,7 @@ export const StructureRecordSchema = z
       ),
   })
   .catchall(JsonValueSchema)
-  .describe('Complete upstream chain record.');
+  .describe('Upstream chain record with sequence only when includeSequence is true.');
 /** Upstream structure match row: entry metadata plus at most 20 nested chain records. */
 export const StructureMatchSchema = z
   .object({
@@ -102,6 +102,17 @@ export const StructureMatchSchema = z
  * whatever the page size.
  */
 export const NESTED_CHAIN_LIMIT = 20;
+/** Project only returned chain records owned by this call, leaving coordinates and lengths intact. */
+export function omitChainSequences(records: Record<string, unknown>[], notices: string[]) {
+  let omitted = false;
+  for (const record of records) {
+    if (!Object.hasOwn(record, 'sequence')) continue;
+    delete record.sequence;
+    omitted = true;
+  }
+  if (omitted)
+    notices.push('Omitted chain sequences. Repeat with includeSequence: true to include them.');
+}
 /** Structure list metadata; NMR and some EM structures carry a null resolution, which stays null. */
 export const StructureSummarySchema = z
   .object({

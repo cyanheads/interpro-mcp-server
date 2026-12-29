@@ -9,6 +9,7 @@ import {
   continuation,
   decodeCursor,
   decodePositionCursor,
+  decodeSearchCursor,
   encodeCursor,
   encodePositionCursor,
 } from '@/services/interpro/cursors.js';
@@ -28,6 +29,50 @@ describe('routing and continuation boundaries', () => {
     expect(() => resolveEntry('PF00870', 'interpro')).toThrow();
     expect(() => resolveEntry('unknown')).toThrow();
     expect(() => resolveClan('CL0016', 'pirsf')).toThrow();
+  });
+
+  it.each([
+    ['prosite', 'ps01000', 'PS01000'],
+    ['prosite', 'Ps40000', 'PS40000'],
+    ['prosite', 'pS60000', 'PS60000'],
+    ['profile', 'ps01180', 'PS01180'],
+    ['cdd', 'SD00044', 'sd00044'],
+  ] as const)(
+    'routes %s accession %s without an explicit source',
+    (sourceDatabase, input, accession) => {
+      expect(resolveEntry(input)).toEqual({ sourceDatabase, accession });
+      expect(resolveEntry(input, sourceDatabase)).toEqual({ sourceDatabase, accession });
+    },
+  );
+
+  it('resumes explicit-source cursors without relaxing other scope fields', () => {
+    const taxonomy = 'interpro_get_entry_taxonomy';
+    const rank = { taxonId: '1', rank: 'phylum', sourceDatabase: 'profile' };
+    const ranked = encodePositionCursor(taxonomy, { ...rank, accession: 'ps01180' }, 2);
+    const current = { ...rank, accession: 'PS01180' };
+    expect(decodePositionCursor(ranked, taxonomy, current, z.number())).toBe(2);
+    expect(() =>
+      decodePositionCursor(ranked, taxonomy, { ...current, rank: 'class' }, z.number()),
+    ).toThrow();
+    const search = { sourceDatabase: 'prosite', query: 'danio' };
+    const page = encodeCursor(taxonomy, { ...search, accession: 'pS60000' }, 'a');
+    const canonical = { ...search, accession: 'PS60000' };
+    expect(decodeSearchCursor(page, taxonomy, canonical, undefined)).toEqual({
+      query: 'danio',
+      cursor: 'a',
+    });
+    const proteins = 'interpro_find_proteins_by_domain';
+    const query = { sourceDatabase: 'cdd', taxonId: '9606', reviewedOnly: true };
+    const token = encodeCursor(proteins, { ...query, accession: 'SD00044' }, 'b');
+    expect(decodeCursor(token, proteins, { ...query, accession: 'sd00044' })).toBe('b');
+    expect(() => decodeCursor(token, proteins, { ...query, accession: 'sd00045' })).toThrow();
+  });
+
+  it('preserves the spelling of nonstandard accessions with an explicit source', () => {
+    expect(resolveEntry('Custom123', 'profile')).toEqual({
+      accession: 'Custom123',
+      sourceDatabase: 'profile',
+    });
   });
 
   it('rejects path escapes and only uses a foreign next URL as a cursor carrier', () => {

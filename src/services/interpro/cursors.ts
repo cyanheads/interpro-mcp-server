@@ -62,6 +62,33 @@ function open<T>(token: string, operation: string, read: (cursor: Cursor) => T):
     );
   }
 }
+const EntryScope = z.looseObject({
+  accession: z.string().optional(),
+  entryAccession: z.string().optional(),
+});
+/**
+ * Before PS01, PS40, PS60 and sd routing, explicit-source cursors kept the caller's
+ * accession case. Compare that spelling against the entire expected scope as well.
+ */
+function matchesScope(operation: string, stored: string, scope: unknown): boolean {
+  if (stored === cursorScope(scope)) return true;
+  if (
+    operation !== 'interpro_get_entry_taxonomy' &&
+    operation !== 'interpro_find_proteins_by_domain' &&
+    operation !== 'interpro_find_structures'
+  )
+    return false;
+  const key = operation === 'interpro_find_structures' ? 'entryAccession' : 'accession';
+  const expected = EntryScope.parse(scope);
+  const accession = expected[key];
+  if (typeof accession !== 'string' || !/^(?:PS(?:01|40|60)\d{3}|sd\d+)$/.test(accession))
+    return false;
+  const original = EntryScope.parse(JSON.parse(stored))[key];
+  return (
+    original?.toLowerCase() === accession.toLowerCase() &&
+    stored === cursorScope({ ...expected, [key]: original })
+  );
+}
 /** Open a token whose scope must equal the caller's target and filters. */
 function openScoped<T>(
   token: string | undefined,
@@ -71,7 +98,7 @@ function openScoped<T>(
 ): T | undefined {
   if (token === undefined) return undefined;
   return open(token, operation, (cursor) => {
-    if (cursor.scope !== cursorScope(scope)) throw new Error('Cursor scope differs.');
+    if (!matchesScope(operation, cursor.scope, scope)) throw new Error('Cursor scope differs.');
     return read(cursor);
   });
 }
@@ -99,8 +126,9 @@ export function decodeSearchCursor(
 ) {
   return open(token, operation, ({ scope: stored, upstreamCursor }) => {
     if (upstreamCursor === undefined) throw new Error('Cursor carries no upstream continuation.');
-    if (stored === cursorScope(scope)) return { query: scope.query, cursor: upstreamCursor };
-    if (alternative && stored === cursorScope({ ...scope, query: alternative }))
+    if (matchesScope(operation, stored, scope))
+      return { query: scope.query, cursor: upstreamCursor };
+    if (alternative && matchesScope(operation, stored, { ...scope, query: alternative }))
       return { query: alternative, cursor: upstreamCursor };
     throw new Error('Cursor scope differs.');
   });

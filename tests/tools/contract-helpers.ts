@@ -2,6 +2,7 @@
  * @fileoverview Shared assertions for tool contract tests run against an injected HTTP boundary.
  * @module tests/tools/contract-helpers
  */
+import { deepStrictEqual } from 'node:assert';
 import type { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { expect, vi } from 'vitest';
 
@@ -64,7 +65,7 @@ export function serverLines(markdown: string): string[] {
 export function twin(result: ToolResult) {
   expect(result.isError, text(result)).not.toBe(true);
   const output = JSON.parse(text(result).match(/`+json\n([\s\S]*?)\n`+/)?.[1] ?? '');
-  expect(
+  deepStrictEqual(
     Object.fromEntries(
       Object.entries(result.structuredContent ?? {}).filter(
         ([key]) =>
@@ -73,7 +74,8 @@ export function twin(result: ToolResult) {
           ),
       ),
     ),
-  ).toEqual(output);
+    output,
+  );
   return output;
 }
 

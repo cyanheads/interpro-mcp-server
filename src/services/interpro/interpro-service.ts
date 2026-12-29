@@ -23,7 +23,7 @@ import {
 } from './http-adapter.js';
 import { RelationshipGraphSchema } from './relationships.js';
 import { readReleaseSources } from './release-sources.js';
-import { apiUrl } from './routing.js';
+import { type ApiPath, type ApiQuery, apiUrl } from './routing.js';
 import { detailSchema, isAccession, JsonObjectSchema, JsonValueSchema } from './schemas.js';
 
 /**
@@ -141,6 +141,8 @@ const describeRecord = ({ reason, accession, sourceDatabase }: MissingRecord) =>
   `${RECORD_NOUNS[reason]} ${accession} in ${sourceDatabase}`;
 /** Domain status handling selected by the tool workflow. */
 export interface RequestOptions {
+  /** Failure of a related read cannot establish that the primary record was withdrawn. */
+  readonly auxiliary?: 'linked records' | 'protein name lookup';
   readonly continuation?: boolean;
   readonly missing?: MissingRecord;
   /** Best-effort enrichment may use a free start but never enter the required-read queue. */
@@ -206,8 +208,8 @@ export class InterproService {
   /** Fetch, classify, parse and validate one fixed-origin operation within a shared call. */
   request<T extends z.ZodType>(
     call: InterproCall,
-    segments: readonly string[],
-    query: Readonly<Record<string, string | number | boolean | undefined>>,
+    segments: ApiPath,
+    query: ApiQuery,
     schema: T,
     options: RequestOptions = {},
   ): Promise<InterproResponse<z.output<T>>> {
@@ -216,8 +218,8 @@ export class InterproService {
 
   private async execute<T extends z.ZodType>(
     call: InterproCall,
-    segments: readonly string[],
-    query: Readonly<Record<string, string | number | boolean | undefined>>,
+    segments: ApiPath,
+    query: ApiQuery,
     schema: T | null,
     options: RequestOptions,
   ): Promise<InterproResponse<z.output<T>>> {
@@ -225,6 +227,8 @@ export class InterproService {
     const remaining = call.deadline - performance.now();
     if (remaining <= 0) throw budgetExhausted();
     const sourceUrl = apiUrl(segments, query);
+    const isSearch = segments === 'ebi-search';
+    const provider = isSearch ? 'EBI Search' : 'InterPro';
     const idleOnly = call.idleOnly || options.opportunistic;
     let failedAttempt: McpError | undefined;
     return await withRetry(
@@ -247,7 +251,7 @@ export class InterproService {
                 ? setTimeout(
                     () =>
                       controller.abort(
-                        timeout('InterPro attempt deadline elapsed.', {
+                        timeout(`${provider} attempt deadline elapsed.`, {
                           reason: 'upstream_timeout',
                           retryable: true,
                         }),
@@ -265,7 +269,7 @@ export class InterproService {
               });
               attemptSignal.throwIfAborted();
               // InterPro also uses 404 for database outages, even on valid detail URLs.
-              if (response.status === 404) {
+              if (!isSearch && response.status === 404) {
                 const notFoundTimer = boundNotFoundBody((error) => controller.abort(error));
                 const body = await readBody(response, attemptSignal).finally(() =>
                   clearTimeout(notFoundTimer),
@@ -283,8 +287,11 @@ export class InterproService {
                     status: 404,
                   });
               }
-              if ((response.status === 400 || response.status === 404) && options.continuation)
-                throw validationError('InterPro rejected the continuation cursor.', {
+              if (
+                (response.status === 400 || (!isSearch && response.status === 404)) &&
+                options.continuation
+              )
+                throw validationError(`${provider} rejected the continuation cursor.`, {
                   reason: 'invalid_cursor',
                   retryable: false,
                   status: response.status,
@@ -307,15 +314,30 @@ export class InterproService {
                   ...(family
                     ? {
                         recovery: {
-                          hint: `Use PANTHER family ${family} as the entry accession. Its subfamilies are listed at ${apiUrl(['entry', 'panther', family])}?subfamilies`,
+                          hint: `Use PANTHER family ${family} as the entry accession. List its subfamilies with interpro_get_entry ${JSON.stringify({ accession: family, linkedRecords: 'subfamilies' })}.`,
                         },
                       }
                     : {}),
                 });
               }
-              if (response.status === 204)
+              if (response.status === 204 && !isSearch)
                 return { data: null, sourceUrl, headers: response.headers };
-              if (response.status === 410) {
+              if (options.auxiliary && (response.status === 404 || response.status === 410)) {
+                const hint =
+                  options.auxiliary === 'linked records'
+                    ? 'Retry later or omit linkedRecords, linkedLimit and linkedOffset to read the entry alone.'
+                    : 'Retry with a canonical UniProt accession instead of an entry name.';
+                throw serviceUnavailable(
+                  `InterPro rejected the ${options.auxiliary} request (HTTP ${response.status}).`,
+                  {
+                    reason: 'upstream_rejected',
+                    retryable: false,
+                    status: response.status,
+                    recovery: { hint },
+                  },
+                );
+              }
+              if (response.status === 410 && !isSearch) {
                 const body = await readBody(response, attemptSignal);
                 let withdrawal: Record<string, unknown> = {};
                 try {
@@ -353,7 +375,7 @@ export class InterproService {
                 });
               }
               if (!response.ok)
-                throw await upstreamStatusError(response, 'InterPro', options.timeout408Hint);
+                throw await upstreamStatusError(response, provider, options.timeout408Hint);
               if (schema === null) {
                 // Cancellation closes the stream synchronously. Producer teardown can hang.
                 response.body?.cancel().catch(() => {
@@ -369,13 +391,13 @@ export class InterproService {
               }
               const encoding = response.headers.get('content-encoding');
               if (encoding && encoding.toLowerCase() !== 'identity')
-                throw serviceUnavailable('InterPro returned an unexpected content encoding.', {
+                throw serviceUnavailable(`${provider} returned an unexpected content encoding.`, {
                   reason: 'upstream_shape_invalid',
                   retryable: false,
                 });
               const body = await readBody(response, attemptSignal);
               if (/^\s*<(?:!doctype\s+html|html[\s>])/i.test(body))
-                throw serviceUnavailable('InterPro returned HTML instead of JSON.', {
+                throw serviceUnavailable(`${provider} returned HTML instead of JSON.`, {
                   reason: 'upstream_unavailable',
                   retryable: true,
                 });
@@ -384,7 +406,7 @@ export class InterproService {
                 json = JSON.parse(body);
               } catch (cause) {
                 throw serviceUnavailable(
-                  'InterPro returned malformed JSON.',
+                  `${provider} returned malformed JSON.`,
                   { reason: 'upstream_shape_invalid', retryable: false },
                   { cause },
                 );
@@ -392,7 +414,7 @@ export class InterproService {
               const parsed = schema.safeParse(json);
               if (!parsed.success)
                 throw serviceUnavailable(
-                  'InterPro JSON does not match the required response structure.',
+                  `${provider} JSON does not match the required response structure.`,
                   { reason: 'upstream_shape_invalid', retryable: false },
                 );
               attemptSignal.throwIfAborted();
@@ -404,7 +426,7 @@ export class InterproService {
               if (controller.signal.aborted) throw controller.signal.reason;
               if (cause instanceof McpError) throw cause;
               throw serviceUnavailable(
-                'InterPro network request failed.',
+                `${provider} network request failed.`,
                 { reason: 'upstream_unavailable', retryable: true },
                 { cause },
               );

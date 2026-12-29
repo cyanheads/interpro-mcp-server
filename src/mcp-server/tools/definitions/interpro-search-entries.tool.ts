@@ -17,16 +17,18 @@ import {
   type InterproCall,
   idleRead,
 } from '@/services/interpro/interpro-service.js';
+import { keywordSearch } from '@/services/interpro/keyword-search.js';
 import { ENTRY_ROUTES } from '@/services/interpro/routing.js';
 import {
-  defaultedString,
   EntrySummarySchema,
   EntryTypeSchema,
   JsonValueSchema,
   listSchema,
+  OptionalEntryTypeSchema,
   optionalString,
   PageSchema,
   SourceDatabaseSchema,
+  vocabularyInput,
 } from '@/services/interpro/schemas.js';
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
@@ -35,6 +37,7 @@ const MAX_LIMIT = 100;
 const QuerySchema = z.object({
   sourceDatabase: SourceDatabaseSchema,
   query: z.string().optional().describe('Applied text search.'),
+  keywords: z.string().optional().describe('Words searched in the EBI Search InterPro index.'),
   entryType: EntryTypeSchema.optional().describe('Applied entry type.'),
   goTerm: z.string().optional().describe('Applied GO identifier.'),
   goCategory: z.enum(['P', 'F', 'C']).optional().describe('Applied GO category.'),
@@ -48,26 +51,30 @@ const EntryPageSchema = listSchema(
 export const interproSearchEntries = tool(OPERATION, {
   title: 'Search InterPro entries',
   description:
-    'Search InterPro entries and member signatures by a case-insensitive substring of the full name, short name, or accession, preserving word order and punctuation. Filter by entry type or GO annotation. GO filters require sourceDatabase interpro; integratedInto selects member signatures for an InterPro accession. Results are cursor-paged; use interpro_get_entry for full metadata.',
+    'Search InterPro entries and member signatures by a case-insensitive substring of the full name, short name, or accession, preserving word order and punctuation. Alternatively, use keywords for all words across indexed fields including names and descriptions via EBI Search. Both modes accept entry type. Only query or browsing supports GO annotation and integration filters. GO filters require sourceDatabase interpro; integratedInto selects member signatures for an InterPro accession. Results are cursor-paged; use interpro_get_entry for full metadata.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:interpro_search_entries:read'],
   input: z.object({
-    sourceDatabase: defaultedString(SourceDatabaseSchema.default('interpro')).describe(
+    sourceDatabase: vocabularyInput(SourceDatabaseSchema.default('interpro')).describe(
       'Database to search; defaults to interpro.',
+    ),
+    keywords: optionalString(SearchQuerySchema).describe(
+      'All words in any order via EMBL-EBI Search, including descriptions and cross-references. Punctuation separates words. AND, OR and NOT are literal words. Combine only with sourceDatabase, entryType, limit and cursor. Results in relevance order, up to the first 100,000 hits.',
     ),
     query: optionalString(SearchQuerySchema).describe(
       'Case-insensitive substring of the full name, short name, or accession. Word order and punctuation matter. After a literal miss, the tool may retry once with normalized quotes, dashes, whitespace and spelled-out Greek letters. Descriptions are outside the search. Omit all filters to browse the database.',
     ),
-    entryType: optionalString(EntryTypeSchema).describe('Entry annotation type.'),
-    goTerm: optionalString(
+    entryType: OptionalEntryTypeSchema.describe('Entry annotation type.'),
+    goTerm: vocabularyInput(
       z
         .string()
-        .trim()
-        .regex(/^GO:\d{7}$/),
+        .regex(/^GO:\d{7}$/)
+        .optional(),
+      'upper',
     ).describe(
       'GO annotation identifier such as GO:0003677; requires sourceDatabase interpro and cannot combine with goCategory.',
     ),
-    goCategory: optionalString(z.enum(['P', 'F', 'C'])).describe(
+    goCategory: vocabularyInput(z.enum(['P', 'F', 'C']).optional(), 'upper').describe(
       'GO category: P biological process, F molecular function, C cellular component; requires sourceDatabase interpro and cannot combine with goTerm.',
     ),
     integratedInto: optionalString(
@@ -93,8 +100,19 @@ export const interproSearchEntries = tool(OPERATION, {
   output: z.object({
     query: QuerySchema.describe('Applied canonical filters.'),
     entries: z
-      .array(EntrySummarySchema.describe('Complete entry summary.'))
-      .describe('Complete entry summaries from this page.'),
+      .array(
+        EntrySummarySchema.extend({
+          go_ids: z
+            .array(z.string())
+            .optional()
+            .describe(
+              'GO identifiers supplied by EBI Search for keyword hits, without labels or categories.',
+            ),
+        }).describe('InterPro entry summary or EBI Search keyword hit.'),
+      )
+      .describe(
+        'Keyword summaries omit integration, short names and full descriptions. Use interpro_get_entry for details.',
+      ),
     page: PageSchema.describe('Continuation and upstream total.'),
     sourceUrl: z.string().describe('Official API source URL.'),
   }),
@@ -107,6 +125,31 @@ export const interproSearchEntries = tool(OPERATION, {
     effectiveQuery: z.string().optional().describe('Applied filters as JSON.'),
   },
   errors: [
+    {
+      reason: 'incompatible_keyword_filters',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Keywords are combined with query, GO filters or integratedInto.',
+      retryable: false,
+      recovery:
+        'Use keywords with only sourceDatabase, entryType, limit and cursor, or omit keywords.',
+    },
+    {
+      reason: 'invalid_keywords',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A nonblank keyword search contains no letters or numbers.',
+      retryable: false,
+      recovery: 'Include at least one word or identifier in keywords.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ebi_search_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The EBI Search index has a network or server failure.',
+      retryable: true,
+      recovery:
+        'Retry the keyword search later. For a known name or accession, use query instead of keywords.',
+      thrownBy: 'service',
+    },
     {
       reason: 'incompatible_go_filters',
       code: JsonRpcErrorCode.ValidationError,
@@ -179,6 +222,11 @@ export const interproSearchEntries = tool(OPERATION, {
     ...UPSTREAM_ERRORS,
   ],
   async handler(input, ctx) {
+    if (input.keywords && (input.query || input.goTerm || input.goCategory || input.integratedInto))
+      throw ctx.fail(
+        'incompatible_keyword_filters',
+        'Use keywords separately from query, goTerm, goCategory and integratedInto.',
+      );
     if (input.sourceDatabase !== 'interpro' && (input.goTerm || input.goCategory))
       throw ctx.fail(
         'go_filters_require_interpro',
@@ -191,6 +239,38 @@ export const interproSearchEntries = tool(OPERATION, {
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
     if (input.integratedInto && input.sourceDatabase === 'interpro')
       throw ctx.fail('database_mismatch', 'integratedInto requires a member sourceDatabase.');
+    const finish = (query: z.infer<typeof QuerySchema>, page: z.infer<typeof PageSchema>) => {
+      ctx.enrich.total(page.total);
+      ctx.enrich.echo(JSON.stringify(query));
+      if (page.hasMore) {
+        notices.push(pageGuidance(OPERATION, 'entries', limit, MAX_LIMIT));
+        ctx.enrich.truncated({ shown: page.returned, cap: limit, guidance: notices.join(' ') });
+      } else if (notices.length) ctx.enrich.notice(notices.join(' '));
+    };
+    const service = getInterproService();
+    const call = service.begin(ctx);
+    if (input.keywords) {
+      const query = {
+        sourceDatabase: input.sourceDatabase,
+        keywords: input.keywords,
+        ...(input.entryType && { entryType: input.entryType }),
+      };
+      const { entries, page, sourceUrl, notice } = await keywordSearch(
+        service,
+        call,
+        OPERATION,
+        query,
+        input.cursor,
+        limit,
+      );
+      if (notice) notices.push(notice);
+      if (!page.total)
+        notices.push(
+          'No keyword hits in EBI Search. Try fewer words or a different sourceDatabase.',
+        );
+      finish(query, page);
+      return { query, entries, page, sourceUrl };
+    }
     const query = {
       sourceDatabase: input.sourceDatabase,
       ...(input.query ? { query: input.query } : {}),
@@ -199,8 +279,6 @@ export const interproSearchEntries = tool(OPERATION, {
       ...(input.goCategory ? { goCategory: input.goCategory } : {}),
       ...(input.integratedInto ? { integratedInto: input.integratedInto.toUpperCase() } : {}),
     };
-    const service = getInterproService();
-    const call = service.begin(ctx);
     const read = (request: InterproCall, search: string | undefined, cursor: string | undefined) =>
       service.request(
         request,
@@ -261,8 +339,6 @@ export const interproSearchEntries = tool(OPERATION, {
         );
       }
     }
-    ctx.enrich.total(page.total);
-    ctx.enrich.echo(JSON.stringify(query));
     if (!entries.length && !incomplete && !unverified) {
       const memberText =
         input.sourceDatabase === 'interpro' &&
@@ -274,15 +350,16 @@ export const interproSearchEntries = tool(OPERATION, {
             ? ' Use interpro_get_entry with the accession to infer its member database.'
             : ''),
       );
+      if (!cursor && !next && page.total === 0 && applied && /[\p{L}\p{N}]/u.test(applied))
+        notices.push(
+          'For all words across indexed fields including descriptions, use keywords instead of query. Omit GO and integration filters.',
+        );
       if (page.total === 0 && applied && /\s/.test(applied))
         notices.push(
           'Retry with one distinctive word, such as p53, or match the entry name’s word order and punctuation.',
         );
     }
-    if (next) {
-      notices.push(pageGuidance(OPERATION, 'entries', limit, MAX_LIMIT));
-      ctx.enrich.truncated({ shown: entries.length, cap: limit, guidance: notices.join(' ') });
-    } else if (notices.length) ctx.enrich.notice(notices.join(' '));
+    finish(query, page);
     return { query, entries, page, sourceUrl: response.sourceUrl };
   },
   format: formatInterpro,

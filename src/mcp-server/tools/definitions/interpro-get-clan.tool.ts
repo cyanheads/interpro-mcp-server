@@ -29,6 +29,7 @@ import {
   listSchema,
   optionalString,
   PageSchema,
+  vocabularyInput,
 } from '@/services/interpro/schemas.js';
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
@@ -84,7 +85,7 @@ export const interproGetClan = tool('interpro_get_clan', {
     accession: AccessionSchema.describe(
       'Set accession: CL plus four digits for Pfam, CL plus five digits for CDD, or PIRSF plus digits. Letter case does not affect routing; no URL syntax.',
     ),
-    sourceDatabase: optionalString(ClanSourceSchema).describe(
+    sourceDatabase: vocabularyInput(ClanSourceSchema.optional()).describe(
       'Inferred from CL plus four digits (Pfam), CL plus five digits (CDD), or PIRSF plus digits. Supply explicitly for nonstandard accessions.',
     ),
     includeRelationships: z

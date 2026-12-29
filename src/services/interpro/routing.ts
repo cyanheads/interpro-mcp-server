@@ -7,17 +7,29 @@ import { AccessionSchema, type SourceDatabase } from './schemas.js';
 
 /** Canonical API origin; no upstream continuation URL is fetched directly. */
 export const API_BASE = 'https://www.ebi.ac.uk/interpro/api/';
+/** EBI Search shares the host with InterPro but exposes a separate index. */
+export const EBI_SEARCH_PATH = '/ebisearch/ws/rest/interpro7';
 /** Official reference documentation. */
 export const DOCUMENTATION_URL = 'https://interpro-documentation.readthedocs.io/en/latest/api.html';
+/** InterPro lists these PS01 signatures as profiles. Reference patterns must be disjoint. */
+const PS01_PROFILES = 'PS01(?:031|033|124|178|179|180|225)';
 /** Routing patterns and examples are shared with the reference vocabulary. */
 export const ENTRY_ROUTES: readonly { source: SourceDatabase; pattern: RegExp; example: string }[] =
   [
     { source: 'interpro', pattern: /^IPR\d{6}$/i, example: 'IPR011615' },
     { source: 'pfam', pattern: /^PF\d{5}$/i, example: 'PF00870' },
-    { source: 'prosite', pattern: /^PS00\d{3}$/i, example: 'PS00107' },
-    { source: 'profile', pattern: /^PS5\d{4}$/i, example: 'PS50011' },
+    {
+      source: 'prosite',
+      pattern: new RegExp(String.raw`^(?!${PS01_PROFILES}$)PS(?:00|01|40|60)\d{3}$`, 'i'),
+      example: 'PS00107',
+    },
+    {
+      source: 'profile',
+      pattern: new RegExp(String.raw`^(?:PS5\d{4}|${PS01_PROFILES})$`, 'i'),
+      example: 'PS50011',
+    },
     { source: 'smart', pattern: /^SM\d{5}$/i, example: 'SM00220' },
-    { source: 'cdd', pattern: /^cd\d+$/i, example: 'cd08367' },
+    { source: 'cdd', pattern: /^(?:cd|sd)\d+$/i, example: 'cd08367' },
     { source: 'panther', pattern: /^PTHR\d+(?::SF\d+)?$/i, example: 'PTHR11447' },
     { source: 'cathgene3d', pattern: /^G3DSA:\d+\.\d+\.\d+\.\d+$/i, example: 'G3DSA:3.30.200.20' },
     { source: 'ssf', pattern: /^SSF\d+$/i, example: 'SSF56112' },
@@ -116,13 +128,17 @@ export function resolveClan(
     sourceDatabase: source,
   };
 }
+/** InterPro path segments or the fixed EBI Search index. */
+export type ApiPath = readonly string[] | 'ebi-search';
+/** Undefined parameters are omitted from the URL. */
+export type ApiQuery = Readonly<Record<string, string | number | boolean | undefined>>;
 /** Build fixed-origin requests from independently validated, encoded path segments. */
-export function apiUrl(
-  segments: readonly string[],
-  query: Readonly<Record<string, string | number | boolean | undefined>> = {},
-): string {
-  const path = segments.map((part) => encodeURIComponent(AccessionSchema.parse(part))).join('/');
-  const url = new URL(`${path}${path ? '/' : ''}`, API_BASE);
+export function apiUrl(segments: ApiPath, query: ApiQuery = {}): string {
+  const path =
+    segments === 'ebi-search'
+      ? EBI_SEARCH_PATH
+      : segments.map((part) => `${encodeURIComponent(AccessionSchema.parse(part))}/`).join('');
+  const url = new URL(path, API_BASE);
   for (const [key, value] of Object.entries(query))
     if (value !== undefined) url.searchParams.set(key, String(value));
   return url.href;

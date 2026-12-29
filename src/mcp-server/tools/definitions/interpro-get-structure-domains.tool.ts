@@ -15,6 +15,11 @@ import {
   type InterproCall,
   type InterproService,
 } from '@/services/interpro/interpro-service.js';
+import {
+  matchFilterInputs,
+  matchFilterNotice,
+  matchFilters,
+} from '@/services/interpro/match-filters.js';
 import { apiUrl } from '@/services/interpro/routing.js';
 import {
   detailSchema,
@@ -28,6 +33,7 @@ import {
   ChainSchema,
   isChain,
   NESTED_CHAIN_LIMIT,
+  omitChainSequences,
   PdbIdSchema,
   StructureMatchSchema,
   StructureMetadataSchema,
@@ -72,7 +78,9 @@ const CoverageSchema = z.object({
     .number()
     .int()
     .nonnegative()
-    .describe('Upstream total match count for the structure, or for the chain when one is set.'),
+    .describe(
+      'Upstream total match count for the selected structure, chain and signature filters.',
+    ),
   returnedMatches: z
     .number()
     .int()
@@ -87,7 +95,7 @@ const CoverageSchema = z.object({
   nextCursor: z
     .string()
     .optional()
-    .describe('Opaque cursor resuming at the next whole match for the same pdbId and chain.'),
+    .describe('Opaque cursor resuming at the next match with unchanged target and filters.'),
 });
 const MappingPageSchema = z.object({
   totalProteins: z.number().int().nonnegative().describe('Upstream total distinct proteins.'),
@@ -159,11 +167,18 @@ async function readProteinMappings(
 export const interproGetStructureDomains = tool('interpro_get_structure_domains', {
   title: 'Map structure domains',
   description:
-    "Retrieve InterPro and member-signature matches on one PDB entry's protein chains. Each chain record keeps match locations in chain numbering (1-based start/end beside author auth_start/auth_end, which can be null), in UniProt numbering, and the chain-to-UniProt residue map, with discontinuous fragments preserved; the UniProt protein is null for unmapped chains. InterPro nests at most 20 chain records per match; set chain to read one chain completely. Each segment holds up to limit whole matches; the first carries structure metadata listing the protein chains. If InterPro lists mapped proteins but zero entries and matches, look for proteinMappings and use interpro_get_protein_domains for the UniProt annotations. Continue coverage.nextCursor until hasMore is false.",
+    "Retrieve InterPro and member-signature matches on one PDB entry's protein chains. Filter matches by sourceDatabase or entryType, or both. Each chain record keeps match locations in chain numbering (1-based start/end beside author auth_start/auth_end, which can be null), in UniProt numbering, and the chain-to-UniProt residue map, with discontinuous fragments preserved. The UniProt protein is null for unmapped chains. Set includeSequence for chain sequences. InterPro nests at most 20 chain records per match. Set chain to read one chain completely. Each segment holds up to limit whole matches. The first carries structure metadata listing the protein chains. Without signature filters, if InterPro lists mapped proteins but zero entries and matches, look for proteinMappings and use interpro_get_protein_domains for the UniProt annotations. Continue coverage.nextCursor until hasMore is false.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:interpro_get_structure_domains:read'],
   input: z.object({
     pdbId: PdbIdSchema,
+    ...matchFilterInputs,
+    includeSequence: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include the sequence of each matched chain in structures[].record when available. Defaults to false.',
+      ),
     chain: optionalString(ChainSchema).describe(
       'Protein chain to map, case-sensitive and one of structure.chains, such as A; omit for every chain.',
     ),
@@ -176,7 +191,7 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
         'Positive integer number of whole matches per segment, each with all its chain records; values above 60 are clamped to 60 with a notice; defaults to 10.',
       ),
     cursor: optionalString(z.string().trim().max(4096)).describe(
-      'Opaque coverage.nextCursor with unchanged pdbId and chain; limit may change.',
+      'Opaque coverage.nextCursor with unchanged pdbId, chain, sourceDatabase and entryType; limit and includeSequence may change.',
     ),
   }),
   inputAliases: { accession: 'pdbId' },
@@ -213,7 +228,7 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
             entry: z.string().describe('Accession of the match in matches this record belongs to.'),
             record: StructureRecordSchema,
           })
-          .describe('One upstream chain record of a match, unchanged.'),
+          .describe('One chain record of a match, with sequence only on request.'),
       )
       .describe('Every chain record of this segment’s matches, grouped by match in matches order.'),
     coverage: CoverageSchema.describe('Where this segment sits in the structure map.'),
@@ -221,7 +236,7 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
       .array(StructureProteinMappingSchema)
       .optional()
       .describe(
-        'Chain mappings from one recovery page when InterPro supplies no structure matches.',
+        'Chain mappings from one recovery page when InterPro supplies no unfiltered structure matches.',
       ),
     proteinMappingPage: MappingPageSchema.optional().describe(
       'Coverage of the optional UniProt recovery page, separate from match coverage.',
@@ -239,7 +254,10 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
       .int()
       .optional()
       .describe('Effective limit after clamping: the most whole matches one segment holds.'),
-    effectiveQuery: z.string().optional().describe('Applied pdbId and chain as JSON.'),
+    effectiveQuery: z
+      .string()
+      .optional()
+      .describe('Applied pdbId, chain and signature filters as JSON.'),
   },
   errors: [
     {
@@ -283,7 +301,7 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
       when: 'Cursor decoding or scope fails, the page it resumes inside changed, or upstream rejects continuation.',
       retryable: false,
       recovery:
-        'Repeat the same tool without cursor to restart pagination, keeping the intended pdbId and chain.',
+        'Repeat the same tool without cursor to restart pagination, keeping the intended pdbId, chain and signature filters.',
       thrownBy: 'service',
     },
     {
@@ -301,7 +319,8 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
     const pdbId = input.pdbId.toLowerCase();
     const { chain } = input;
     const limit = Math.min(input.limit, MAX_LIMIT);
-    const scope = { pdbId, ...(chain !== undefined ? { chain } : {}) };
+    const filters = matchFilters(input);
+    const scope = { pdbId, ...(chain !== undefined ? { chain } : {}), ...filters };
     const start = decodePositionCursor(input.cursor, OPERATION, scope, PositionSchema);
     const stale = () =>
       ctx.fail('invalid_cursor', 'Cursor no longer matches the InterPro page it resumes inside.');
@@ -338,7 +357,14 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
         );
       }
     }
-    const segments = ['entry', 'all', 'structure', 'pdb', pdbId, ...(chain ? [chain] : [])];
+    const segments = [
+      'entry',
+      filters.sourceDatabase ?? 'all',
+      'structure',
+      'pdb',
+      pdbId,
+      ...(chain ? [chain] : []),
+    ];
 
     const items: { match: Match; at: Position }[] = [];
     let totalMatches = 0;
@@ -352,7 +378,7 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
       const response = await service.request(
         call,
         segments,
-        { page_size: PAGE_SIZE, cursor: page },
+        { page_size: PAGE_SIZE, cursor: page, type: filters.entryType },
         listSchema(StructureMatchSchema),
         page ? { continuation: true } : { missing: { ...missing, list: true } },
       );
@@ -412,6 +438,13 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
     };
     const notices =
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
+    const filtered = filters.sourceDatabase || filters.entryType;
+    if (filtered) notices.push(matchFilterNotice(filters, totalMatches));
+    if (!input.includeSequence)
+      omitChainSequences(
+        output.structures.map(({ record }) => record),
+        notices,
+      );
     const limited = output.matches.filter((match) => match.chainRecordLimitReached);
     let recovery: Awaited<ReturnType<typeof readProteinMappings>> | undefined;
     if (limited.length) {
@@ -422,13 +455,13 @@ export const interproGetStructureDomains = tool('interpro_get_structure_domains'
     }
     if (coverage.nextCursor)
       notices.push(
-        `This segment holds ${count} whole match${count === 1 ? '' : 'es'}${count < limit ? ` and reached the ${maxPages}-page read limit` : ''}. Continue with interpro_get_structure_domains ${JSON.stringify({ ...scope, limit, cursor: coverage.nextCursor })} before concluding that a chain has no annotation${limit < MAX_LIMIT ? `; limit may rise to ${MAX_LIMIT} for larger segments` : ''}.`,
+        `This segment holds ${count} whole match${count === 1 ? '' : 'es'}${count < limit ? ` and reached the ${maxPages}-page read limit` : ''}. Continue with interpro_get_structure_domains ${JSON.stringify({ ...scope, ...(input.includeSequence ? { includeSequence: true } : {}), limit, cursor: coverage.nextCursor })} before concluding that a chain has no annotation${limit < MAX_LIMIT ? `; limit may rise to ${MAX_LIMIT} for larger segments` : ''}.`,
       );
     else if (start)
       notices.push(
         'This is the final resumed segment. Only the combined segments cover the traversal; upstream pagination is not a snapshot.',
       );
-    else if (!coverage.returnedMatches) {
+    else if (!filtered && !coverage.returnedMatches) {
       if (
         totalMatches === 0 &&
         structure?.chains.length &&

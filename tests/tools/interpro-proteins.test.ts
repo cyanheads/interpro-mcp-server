@@ -2,6 +2,7 @@
  * @fileoverview Protein workflows tested through real handlers and injected HTTP Responses.
  * @module tests/tools/interpro-proteins
  */
+import { deepStrictEqual } from 'node:assert';
 import { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -411,6 +412,118 @@ describe('residue-rule map stage', () => {
 
 describe('architecture discovery mode', () => {
   const architectureId = '726173b0dde7bbc50c5d845a39c992d18faf18f3';
+  it('toggles readable composition across cursors without losing sparse fields or changing selection', async () => {
+    const base = { accession: 'PF07714', isFragment: false, limit: 1 };
+    const rows = [
+      { ida: 'PF07679:IPR013098-PF07679:IPR013098-PF13927', ida_id: architectureId },
+      { ida: null },
+      {},
+    ].map((extra_fields) => ({ metadata: protein, entries: [], taxa: [], extra_fields }));
+    const fetch = network([
+      page([rows[0]], '?cursor=b', 3),
+      page([rows[1]], '?cursor=c', 3),
+      page([rows[2]], null, 3),
+    ]);
+    const first = twin(
+      await settle(runToolContract(discovery, { ...base, includeArchitecture: true })),
+    );
+    const second = twin(
+      await settle(
+        runToolContract(discovery, {
+          ...base,
+          cursor: first.page.nextCursor,
+          includeArchitecture: false,
+        }),
+      ),
+    );
+    const third = twin(
+      await settle(
+        runToolContract(discovery, {
+          ...base,
+          cursor: second.page.nextCursor,
+          includeArchitecture: true,
+        }),
+      ),
+    );
+    expect([...first.proteins, ...second.proteins, ...third.proteins]).toEqual(rows);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get('extra_fields'))).toEqual([
+      'is_fragment,ida_id,ida',
+      'is_fragment,ida_id',
+      'is_fragment,ida_id,ida',
+    ]);
+    expect(first.query).toEqual({
+      accession: 'PF07714',
+      sourceDatabase: 'pfam',
+      reviewedOnly: true,
+      taxonId: '9606',
+      isFragment: false,
+    });
+  });
+  it('requests composition alongside the grouping and proteome, preserving missing details', async () => {
+    const input = {
+      accession: 'PF07714',
+      includeArchitecture: true,
+      architectureId,
+      proteomeId: 'UP000005640',
+      isFragment: false,
+      limit: 51,
+    };
+    const row = { metadata: protein, extra_fields: { ida_id: architectureId, ida: null } };
+    const fetch = network([
+      page([row]),
+      page([{ ...row, extra_fields: { ida_id: '0'.repeat(40) } }]),
+    ]);
+    const result = await settle(runToolContract(discovery, input));
+    expect(twin(result).proteins).toEqual([
+      {
+        ...row,
+        detailAvailability: {
+          entries: 'unavailable',
+          taxa: 'unavailable',
+          proteomes: 'unavailable',
+        },
+      },
+    ]);
+    expect(text(result)).toContain('clamped to 50');
+    const url = new URL(fetch.mock.calls[0]?.[0] ?? '');
+    expect(url.pathname).toContain('/proteome/uniprot/UP000005640/');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      page_size: '50',
+      extra_fields: 'is_fragment,ida_id,ida',
+      is_fragment: 'false',
+      ida: architectureId,
+    });
+    failure(await settle(runToolContract(discovery, input)), 'upstream_shape_invalid', discovery);
+  });
+  it.each([408, 504])(
+    'keeps smaller-page guidance when a composition request times out (%i)',
+    async (status) => {
+      const fetch = network([new Response(null, { status })]);
+      const result = await settle(
+        runToolContract(discovery, { accession: 'PF07714', includeArchitecture: true }),
+      );
+      failure(result, 'upstream_timeout', discovery);
+      expect(text(result)).toContain('smaller limit');
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('distinguishes an empty composition page from an invalid selection', async () => {
+    const fetch = network([page([]), ...selectorDetails('PF07714', '9606')]);
+    const result = await settle(
+      runToolContract(discovery, { accession: 'PF07714', includeArchitecture: true }),
+    );
+    expect(twin(result).proteins).toEqual([]);
+    expect(text(result)).toContain('No proteins matched');
+    const invalidInput: { accession: string } & Record<string, unknown> = {
+      accession: 'PF07714',
+      includeArchitecture: 'sometimes',
+    };
+    const invalid = await settle(runToolContract(discovery, invalidInput));
+    expect(invalid.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it('retains supplied nested entry/taxon records and their original field types', async () => {
     const row = {
       metadata: protein,
@@ -599,6 +712,119 @@ describe('protein workflow shared failure contracts', () => {
         expect(fetch).toHaveBeenCalledTimes(1);
       }
     }
+  });
+});
+
+describe('protein map names and match filters', () => {
+  it('resolves an unreviewed name and shares the filtered cursor with its canonical accession', async () => {
+    const accession = 'A0A023HJ61';
+    const metadata = { ...protein, accession };
+    const fetch = network([
+      Response.json({ endpoint: 'protein', source_database: 'unreviewed', accession }),
+      Response.json({ metadata }),
+      page([match()], '?cursor=p2', 2),
+      Response.json({ metadata }),
+      page([match('PF00069')], null, 2),
+    ]);
+    const filters = { sourceDatabase: 'pfam', entryType: 'domain' } as const;
+    const first = await settle(
+      runToolContract(map, {
+        accession: ' a0a023hj61_human ',
+        sourceDatabase: 'Pfam',
+        entryType: 'Domain',
+        limit: 1,
+      }),
+    );
+    const opening = twin(first);
+    expect(opening.accession).toBe(accession);
+    expect(opening.selection).toMatchObject(filters);
+    expect(first.structuredContent).toMatchObject({
+      totalCount: 2,
+      notice: expect.stringContaining('A0A023HJ61_HUMAN'),
+    });
+    expect(text(first)).toContain('"sourceDatabase":"pfam","entryType":"domain"');
+    const cursor = opening.coverage.nextCursor;
+    failure(await settle(runToolContract(map, { accession, cursor })), 'invalid_cursor');
+    const last = twin(await settle(runToolContract(map, { accession, cursor, ...filters })));
+    expect(last.coverage.hasMore).toBe(false);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      '/interpro/api/utils/accession/A0A023HJ61_HUMAN/',
+      '/interpro/api/protein/uniprot/A0A023HJ61/',
+      '/interpro/api/entry/pfam/protein/uniprot/A0A023HJ61/',
+      '/interpro/api/protein/uniprot/A0A023HJ61/',
+      '/interpro/api/entry/pfam/protein/uniprot/A0A023HJ61/',
+    ]);
+    expect(fetch.mock.calls[4]?.[0]).toContain('type=domain');
+    expect(fetch.mock.calls[4]?.[0]).toContain('cursor=p2');
+  });
+
+  it('does not infer protein withdrawal from an entry name lookup failure', async () => {
+    const fetch = network([new Response(null, { status: 410 })]);
+    const result = await settle(runToolContract(map, { accession: 'INS_HUMAN' }));
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: -32000,
+        data: {
+          reason: 'upstream_rejected',
+          status: 410,
+          retryable: false,
+          recovery: { hint: expect.stringContaining('canonical UniProt accession') },
+        },
+      },
+    });
+    expect(text(result)).toContain('canonical UniProt accession');
+    expect(text(result)).not.toContain('withdrawn');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects non-protein or malformed lookups and classifies misses', async () => {
+    const fetch = network([
+      new Response(null, { status: 204 }),
+      new Response(null, { status: 404 }),
+      Response.json({ endpoint: 'entry', accession: 'P04637' }),
+      Response.json({ endpoint: 'protein', accession: 'P04637-2' }),
+      Response.json({ endpoint: 'protein', accession: 'sp|P04637|P53_HUMAN' }),
+    ]);
+    for (const reason of [
+      'protein_not_found',
+      'protein_not_found',
+      'upstream_shape_invalid',
+      'upstream_shape_invalid',
+      'upstream_shape_invalid',
+    ])
+      failure(await settle(runToolContract(map, { accession: 'P53_NOPE' })), reason);
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it('keeps extras and rules across a filtered empty match page and its continuation', async () => {
+    const fetch = network([
+      detail(),
+      new Response(null, { status: 204 }),
+      Response.json(extra),
+      detail(),
+      Response.json({}),
+    ]);
+    const input = {
+      accession: 'P04637',
+      entryType: 'ptm',
+      includeExtraFeatures: true,
+      includeResidueAnnotations: true,
+      limit: 1,
+    } as const;
+    const first = await settle(runToolContract(map, input));
+    const opening = twin(first);
+    expect(opening.extraFeatures).toEqual(extra);
+    expect(opening.coverage).toMatchObject({ totalMatches: 0, scannedMatches: 0, hasMore: true });
+    expect(text(first)).toContain('ptm');
+    expect(text(first)).toContain('extra features');
+    expect(text(first)).not.toContain('no returned signature matches');
+    const last = twin(
+      await settle(runToolContract(map, { ...input, cursor: opening.coverage.nextCursor })),
+    );
+    expect(last.residueAnnotations).toEqual({});
+    expect(last.coverage).toMatchObject({ totalMatches: 0, hasMore: false });
+    expect(fetch.mock.calls[1]?.[0]).toContain('/entry/all/protein/uniprot/P04637/');
+    expect(fetch.mock.calls[1]?.[0]).toContain('type=ptm');
   });
 });
 
@@ -1139,7 +1365,7 @@ describe('protein map segments by record limit', () => {
       // Every selected match exactly once, whole and verbatim, with every location and fragment.
       expect(accessions(returned).toSorted()).toEqual(accessions(selected).toSorted());
       const source = new Map(selected.map((row) => [row.metadata.accession, row]));
-      for (const row of returned) expect(row).toEqual(source.get(row.metadata.accession));
+      for (const row of returned) deepStrictEqual(row, source.get(row.metadata.accession));
       // The segments' coverage adds up to the whole match list.
       const sum = (key: string) =>
         segments.reduce((total, { output }) => total + output.coverage[key], 0);
@@ -1332,7 +1558,10 @@ describe('protein map segments by record limit', () => {
       const returnedFeatures = withFeatures.flatMap(({ output }) =>
         Object.entries(output.extraFeatures),
       );
-      expect(returnedFeatures).toEqual(selected.toSorted(([a], [b]) => (a < b ? -1 : 1)));
+      deepStrictEqual(
+        returnedFeatures,
+        selected.toSorted(([a], [b]) => (a < b ? -1 : 1)),
+      );
       const last = segments.at(-1) as Segment;
       expect(last.output.coverage).toMatchObject({ complete: false, hasMore: false });
       expect(last.notice).toContain('Only the combined segments');
@@ -1935,6 +2164,33 @@ describe('protein isoform maps', () => {
   /** The isoform record a first segment carries by default: no features, no sequence. */
   const header = { accession: 'P04637-2', protein_acc: 'P04637', length: 341 };
   const sorted: Key[] = ['PTHR11447', 'PF08563', 'G3DSA:6.10.50.20', 'PF00870', 'PR00386'];
+  it('filters the isoform before paging, counting and residue selection', async () => {
+    const fetch = network(Array.from({ length: 5 }, () => Response.json(isoform)));
+    const input = { accession: 'P04637-2', sourceDatabase: 'pfam', limit: 1 } as const;
+    const first = twin(await settle(runToolContract(map, input)));
+    expect(first.matches).toEqual([row('PF08563')]);
+    expect(first.coverage).toMatchObject({ totalMatches: 2, scannedMatches: 1 });
+    const cursor = first.coverage.nextCursor;
+    failure(
+      await settle(runToolContract(map, { ...input, cursor, entryType: 'domain' })),
+      'invalid_cursor',
+    );
+    expect(twin(await settle(runToolContract(map, { ...input, cursor }))).matches).toEqual([
+      row('PF00870'),
+    ]);
+    const filtered = { ...input, entryType: 'domain' } as const;
+    const domain = twin(await settle(runToolContract(map, filtered)));
+    expect(domain.matches).toEqual([row('PF00870')]);
+    expect(domain.coverage.totalMatches).toBe(1);
+    const miss = await settle(runToolContract(map, { ...filtered, residuePosition: 10 }));
+    expect(twin(miss).coverage).toMatchObject({ scannedMatches: 1, returnedMatches: 0 });
+    expect(text(miss)).toContain('position');
+    const empty = await settle(runToolContract(map, { ...input, entryType: 'family' }));
+    expect(twin(empty).coverage.totalMatches).toBe(0);
+    expect(text(empty)).toContain('family');
+    expect(text(empty)).not.toContain('no returned signature matches');
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
   /** A feature as a canonical match row: metadata without locations, one isoform protein record. */
   function row(key: Key) {
     const { locations, ...metadata } = features[key];
@@ -2221,6 +2477,10 @@ describe('protein isoform maps', () => {
     const advertised = new RegExp(accession.pattern);
     const longest = `P04637-1${'0'.repeat(92)}`;
     for (const valid of [
+      'P53_HUMAN',
+      'p53_human',
+      'A0A023HJ61_HUMAN',
+      'Q9BQE9_HUMAN',
       'P04637',
       'p04637',
       'P04637-2',
@@ -2233,6 +2493,11 @@ describe('protein isoform maps', () => {
     ])
       expect(advertised.test(valid), valid).toBe(true);
     for (const invalid of [
+      'TP53',
+      'ABCDEF_HUMAN',
+      'A0A023HJ61_HUMANX',
+      'P53_HUMAN-2',
+      'sp|P53_HUMAN|P53_HUMAN',
       'P04637-0',
       'P04637-02',
       'P04637-',
@@ -3764,12 +4029,12 @@ describe('all-organism discovery and empty-result guidance', () => {
     expect(text(result)).toMatch(/cancel/i);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
-  it('gives the parent family URL for a missing PANTHER subfamily in both tools', async () => {
+  it('gives the parent subfamilies call for a missing PANTHER subfamily in both tools', async () => {
     const { interproGetEntry } = await import(
       '@/mcp-server/tools/definitions/interpro-get-entry.tool.js'
     );
     const accession = 'PTHR11447:SF6';
-    const parentUrl = 'https://www.ebi.ac.uk/interpro/api/entry/panther/PTHR11447/?subfamilies';
+    const parentCall = 'interpro_get_entry {"accession":"PTHR11447","linkedRecords":"subfamilies"}';
     for (const definition of [discovery, interproGetEntry]) {
       network(
         Array.from(
@@ -3784,11 +4049,11 @@ describe('all-organism discovery and empty-result guidance', () => {
           code: definition.errors?.find((entry) => entry.reason === 'entry_not_found')?.code,
           data: {
             reason: 'entry_not_found',
-            recovery: { hint: expect.stringContaining(parentUrl) },
+            recovery: { hint: expect.stringContaining(parentCall) },
           },
         },
       });
-      expect(text(result)).toContain(parentUrl);
+      expect(text(result)).toContain(parentCall);
     }
   });
   /** The notice of an empty first page for `input`, checked on both surfaces. */

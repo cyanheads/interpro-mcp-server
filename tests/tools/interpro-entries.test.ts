@@ -2,9 +2,11 @@
  * @fileoverview Entry and clan contracts at the injected HTTP boundary.
  * @module tests/tools/interpro-entries
  */
+import { deepStrictEqual } from 'node:assert';
 import { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { encodePositionCursor } from '@/services/interpro/cursors.js';
 import { failure, queuedFetch, serverLines, settle, text, twin } from './contract-helpers.js';
 
 let interproGetClan: typeof import('@/mcp-server/tools/definitions/interpro-get-clan.tool.js')['interproGetClan'];
@@ -54,6 +56,172 @@ beforeEach(async () => {
   ({ initInterproService } = await import('@/services/interpro/interpro-service.js'));
 });
 afterEach(() => vi.useRealTimers());
+
+describe('EBI Search keywords', () => {
+  const hit = {
+    id: 'IPR011615',
+    fields: {
+      source_database: ['INTERPRO'],
+      type: ['domain'],
+      name: ['p53, DNA-binding domain'],
+      GO: ['GO:0000976'],
+    },
+  };
+  const search = (entries: unknown[], hitCount = entries.length) =>
+    Response.json({ hitCount, entries });
+  const run = (input: Record<string, unknown>) =>
+    settle(runToolContract(interproSearchEntries, input));
+
+  it('requires literal words and projects ordered summaries, including an unnamed hit', async () => {
+    const fetch = network([
+      search([hit, { id: 'IPR002117', fields: { ...hit.fields, name: [], GO: [] } }]),
+    ]);
+    const keywords = 'p53 “DNA-binding” AND name:β* (OR NOT)';
+    const result = await run({ keywords, entryType: 'domain' });
+    const output = twin(result);
+    expect(output.entries).toEqual([
+      {
+        accession: 'IPR011615',
+        source_database: 'interpro',
+        name: 'p53, DNA-binding domain',
+        type: 'domain',
+        go_ids: ['GO:0000976'],
+      },
+      { accession: 'IPR002117', source_database: 'interpro', type: 'domain', go_ids: [] },
+    ]);
+    expect(output.query).toEqual({ sourceDatabase: 'interpro', keywords, entryType: 'domain' });
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: JSON.stringify(output.query),
+      totalCount: 2,
+    });
+    expect(output.sourceUrl).toBe(fetch.mock.calls[0]?.[0]);
+    const url = new URL(output.sourceUrl);
+    expect(url.origin + url.pathname).toBe('https://www.ebi.ac.uk/ebisearch/ws/rest/interpro7');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      query: '"p53" AND "dna" AND "binding" AND "and" AND "name" AND "β" AND "or" AND "not"',
+      facets: 'source_database:INTERPRO,type:domain',
+      fields: 'name,type,source_database,GO',
+      format: 'json',
+      start: '0',
+      size: '20',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds only the selection to the keyword offset, preserves order and stops on the final hit', async () => {
+    const query = { keywords: 'P53', sourceDatabase: 'pfam' };
+    const row = { id: 'PF00870', fields: { ...hit.fields, source_database: ['PFAM'], GO: [] } };
+    const fetch = network([search([row], 4), search([row, row], 4), search([row], 4)]);
+    const first = twin(await run({ ...query, limit: 1 }));
+    expect(first.entries[0].source_database).toBe('pfam');
+    const cursor = first.page.nextCursor;
+    for (const changed of [
+      { keywords: 'BRCA1', sourceDatabase: 'pfam' },
+      { keywords: 'P53' },
+      { ...query, entryType: 'domain' },
+      { query: 'P53', sourceDatabase: 'pfam' },
+      {},
+    ]) {
+      failure(await run({ ...changed, cursor }), 'invalid_cursor', interproSearchEntries);
+    }
+    const second = twin(await run({ ...query, limit: 2, cursor }));
+    const last = await run({ ...query, limit: 101, cursor: second.page.nextCursor });
+    expect(twin(last).page).toEqual({ total: 4, returned: 1, limit: 100, hasMore: false });
+    expect(text(last)).toContain('clamped to 100');
+    expect(fetch.mock.calls.map(([url]) => new URL(url).searchParams.get('start'))).toEqual([
+      '0',
+      '1',
+      '3',
+    ]);
+    expect(new URL(first.sourceUrl).searchParams.get('facets')).toBe('source_database:PFAM');
+  });
+  it.each([
+    { query: 'p53' },
+    { goTerm: 'GO:0000976' },
+    { goCategory: 'F' },
+    { integratedInto: 'IPR011615', sourceDatabase: 'pfam' },
+  ])('rejects incompatible %j before any request', async (fields) => {
+    const fetch = network([]);
+    failure(
+      await run({ ...fields, keywords: 'p53' }),
+      'incompatible_keyword_filters',
+      interproSearchEntries,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('keeps blank keywords on the ordinary path and distinguishes punctuation from no hits', async () => {
+    const fetch = network([list([]), search([])]);
+    expect(twin(await run({ keywords: '  ' })).sourceUrl).toContain('/interpro/api/entry/');
+    failure(await run({ keywords: '*:*' }), 'invalid_keywords', interproSearchEntries);
+    const empty = await run({ keywords: 'zzzz' });
+    expect(twin(empty).page).toEqual({ total: 0, returned: 0, limit: 20, hasMore: false });
+    expect(text(empty)).toContain('No keyword');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('only suggests changing mode on a definitive first query miss', async () => {
+    network([list([]), list([]), list([], '?cursor=b', 1), list([])]);
+    expect(text(await run({ query: 'Alzheimer' }))).toContain('keywords');
+    expect(text(await run({}))).not.toContain('keywords');
+    const partial = await run({ query: 'Alzheimer' });
+    expect(text(partial)).not.toContain('keywords');
+    expect(
+      text(await run({ query: 'Alzheimer', cursor: twin(partial).page.nextCursor })),
+    ).not.toContain('keywords');
+  });
+  it.each([
+    { hitCount: -1, entries: [] },
+    { hitCount: 1, entries: [] },
+    { hitCount: 1, entries: [{ id: 'IPR000001' }] },
+    { hitCount: 1, entries: [{ ...hit, fields: { ...hit.fields, source_database: ['PFAM'] } }] },
+    { hitCount: 1, entries: [{ ...hit, fields: { ...hit.fields, type: ['family'] } }] },
+  ])('refuses malformed or off-facet hits %j', async (payload) => {
+    network([Response.json(payload)]);
+    failure(
+      await run({ keywords: 'p53', entryType: 'domain' }),
+      'upstream_shape_invalid',
+      interproSearchEntries,
+    );
+  });
+  it('cuts the last page at the EBI window and never offers an unreachable cursor', async () => {
+    const query = { sourceDatabase: 'interpro', keywords: 'protein' };
+    const offset = (start: number) => encodePositionCursor('interpro_search_entries', query, start);
+    const fetch = network([search([hit], 100_001), search([hit], 100_000)]);
+    for (const start of [-1, 0, 1.5, 100_000]) {
+      failure(
+        await run({ ...query, cursor: offset(start) }),
+        'invalid_cursor',
+        interproSearchEntries,
+      );
+    }
+    const last = await run({ ...query, cursor: offset(99_999) });
+    expect(twin(last).page).toEqual({ total: 100_001, limit: 20, returned: 1, hasMore: false });
+    expect(text(last)).toContain('first 100,000');
+    expect(new URL(fetch.mock.calls[0]?.[0] ?? '').searchParams.get('size')).toBe('1');
+    const exact = await run({ ...query, cursor: offset(99_999) });
+    expect(twin(exact).page.hasMore).toBe(false);
+    expect(text(exact)).not.toContain('first 100,000');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('distinguishes an EBI Search outage from a refused continuation and a missing response', async () => {
+    const fetch = network([
+      search([hit], 2),
+      new Response(null, { status: 400 }),
+      new Response(null, { status: 204 }),
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+    ]);
+    const input = { keywords: 'p53', limit: 1 };
+    const first = twin(await run(input));
+    failure(
+      await run({ ...input, cursor: first.page.nextCursor }),
+      'invalid_cursor',
+      interproSearchEntries,
+    );
+    failure(await run(input), 'upstream_shape_invalid', interproSearchEntries);
+    failure(await run(input), 'ebi_search_unavailable', interproSearchEntries);
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+});
 
 describe('entry search contracts', () => {
   it.each([
@@ -194,8 +362,12 @@ describe('entry search contracts', () => {
           ? ' Use interpro_get_entry with the accession to infer its member database.'
           : ''
       }`;
-      expect(result.structuredContent).toMatchObject({ notice: hint });
-      expect(text(result)).toContain(hint);
+      const expected =
+        'query' in input
+          ? `${hint} For all words across indexed fields including descriptions, use keywords instead of query. Omit GO and integration filters.`
+          : hint;
+      expect(result.structuredContent).toMatchObject({ notice: expected });
+      expect(text(result)).toContain(expected);
       expect(fetch).toHaveBeenCalledTimes(1);
     },
   );
@@ -548,7 +720,427 @@ describe('entry search contracts', () => {
   });
 });
 
+describe('entry AI provenance', () => {
+  it.each([
+    ['IPR051234', false, false, 'unreviewed', 'unreviewed'],
+    ['IPR050131', true, true, 'reviewed', 'reviewed'],
+    ['IPR050111', false, true, 'unreviewed', 'reviewed'],
+    ['IPR050173', true, false, 'reviewed', 'unreviewed'],
+    ['IPR050173', null, null, 'review status unknown', 'review status unknown'],
+  ] as const)(
+    'distinguishes entry and fragment reviews for %s (%s, %s)',
+    async (accession, review, checked, entryLabel, fragmentLabel) => {
+      const metadata = {
+        accession,
+        source_database: 'interpro',
+        is_llm: true,
+        is_reviewed_llm: review,
+        description: [{ text: '<p>Fragment.</p>', llm: true, checked }],
+      };
+      network([detail(metadata)]);
+      const result = await settle(runToolContract(interproGetEntry, { accession }));
+      expect(twin(result).entry).toEqual({ ...metadata, descriptionText: 'Fragment.' });
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toContain(`entry name and short name as AI-generated (${entryLabel})`);
+      expect(notice).toContain(`description[0] as AI-generated (${fragmentLabel})`);
+      expect(text(result)).toContain(notice);
+    },
+  );
+  it('identifies only flagged positions in the retained raw array', async () => {
+    const entry = {
+      accession: 'IPR050088',
+      source_database: 'interpro',
+      is_llm: true,
+      description: [
+        { text: 'First.', llm: false },
+        { text: 'Second.', llm: true, checked: true },
+        null,
+        { llm: true },
+      ],
+    };
+    network([detail(entry), detail(entry)]);
+    for (const sections of [undefined, []]) {
+      const result = await settle(
+        runToolContract(interproGetEntry, { accession: entry.accession, sections }),
+      );
+      const output = twin(result);
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toContain('entry name and short name as AI-generated (review status unknown)');
+      expect(notice).not.toContain('description[0]');
+      if (sections) {
+        expect(output.entry).not.toHaveProperty('descriptionText');
+        expect(notice).not.toContain('description[');
+      } else {
+        expect(output.entry.description).toEqual(entry.description);
+        expect(notice).toContain('description[1] as AI-generated (reviewed)');
+        expect(notice).toContain('description[3] as AI-generated (review status unknown)');
+      }
+      expect(text(result)).toContain(notice);
+    }
+  });
+  it.each([false, null, undefined, true])(
+    'leaves member names unattributed for is_llm=%s',
+    async (is_llm) => {
+      network([
+        detail({
+          ...summary,
+          is_llm,
+          is_reviewed_llm: false,
+          description: [{ text: 'Text.', llm: true, checked: true }],
+        }),
+      ]);
+      const result = await settle(runToolContract(interproGetEntry, { accession: 'PF00870' }));
+      twin(result);
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).not.toContain('name');
+      expect(notice.includes('unreviewed')).toBe(is_llm === true);
+      expect(notice).toContain('description[0] as AI-generated (reviewed)');
+      expect(text(result)).toContain(notice);
+    },
+  );
+  it.each([
+    ['IPR051216', true],
+    ['IPR011615', false],
+  ] as const)('does not infer fragment status from %s', async (accession, is_llm) => {
+    network([
+      detail({
+        accession,
+        source_database: 'interpro',
+        is_llm,
+        description: [{ llm: false, text: 'Text.' }, { checked: true }],
+      }),
+    ]);
+    const result = await settle(runToolContract(interproGetEntry, { accession }));
+    twin(result);
+    expect(text(result)).not.toContain('description[');
+    expect(text(result).includes('AI-generated')).toBe(is_llm);
+  });
+});
+
+describe('linked entry records', () => {
+  const entry = { accession: 'IPR011615', source_database: 'interpro' };
+  const family = { accession: 'PTHR11447', source_database: 'panther' };
+  const interaction = {
+    intact_id: 'EBI-1',
+    molecule_1: { accession: 'P04637' },
+    molecule_2: { accession: 'Q9PST7' },
+    pubmed_id: 123,
+    extra: [null],
+  };
+  const subfamily = (suffix: number) => ({
+    metadata: {
+      accession: `PTHR11447:SF${suffix}`,
+      source_database: 'panther',
+      integrated: family.accession,
+      go_terms: [
+        { identifier: 'GO:0000978', name: 'Binding', category: { code: 'F', name: 'Function' } },
+      ],
+    },
+    extra: { retained: true },
+  });
+  it('walks pathway groups in source order without trusting counters or requiring selected sections', async () => {
+    const rows = [{ id: 'A', extra: [null] }, { id: 'B' }, { id: 'C' }, { id: 'D' }, { id: 'E' }];
+    const fetch = network(
+      Array.from({ length: 4 }, () => [
+        detail({ ...entry, counters: { pathways: 90 } }),
+        Response.json({ pathways: { reactome: rows.slice(0, 3), other: rows.slice(3) } }),
+      ]).flat(),
+    );
+    for (const [linkedOffset, returned, nextOffset] of [
+      [0, 2, 2],
+      [2, 2, 4],
+      [4, 1, undefined],
+      [12, 0, undefined],
+    ] as const) {
+      const args = {
+        accession: 'IPR011615',
+        sections: [],
+        linkedRecords: 'pathways',
+        linkedLimit: 2,
+        linkedOffset,
+      };
+      const result = await settle(runToolContract(interproGetEntry, args));
+      const output = twin(result);
+      expect(output.entry).not.toHaveProperty('counters');
+      expect(output.linked).toEqual({
+        kind: 'pathways',
+        total: 5,
+        offset: linkedOffset,
+        limit: 2,
+        returned,
+        hasMore: !!nextOffset,
+        ...(nextOffset && { nextOffset }),
+        records: rows.slice(linkedOffset, linkedOffset + 2).map((pathway, i) => ({
+          database: linkedOffset + i < 3 ? 'reactome' : 'other',
+          pathway,
+        })),
+      });
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(text(result)).toContain(notice);
+      if (nextOffset) expect(notice).toContain(`"linkedOffset":${nextOffset}`);
+      else expect(notice).not.toContain('Continue with');
+    }
+    expect(fetch.mock.calls.slice(0, 2).map(([url]) => url)).toEqual([
+      'https://www.ebi.ac.uk/interpro/api/entry/interpro/IPR011615/',
+      'https://www.ebi.ac.uk/interpro/api/entry/interpro/IPR011615/?pathways=',
+    ]);
+  });
+  it.each([
+    [undefined, 20],
+    [200, 200],
+    [201, 200],
+  ] as const)(
+    'paginates interactions at %s alongside overlap and AI notices',
+    async (linkedLimit, limit) => {
+      network([
+        detail({ ...entry, is_llm: true, overlaps_with: [{ id: 1 }, { id: 2 }] }),
+        Response.json({ interactions: Array(201).fill(interaction) }),
+      ]);
+      const result = await settle(
+        runToolContract(interproGetEntry, {
+          accession: entry.accession,
+          overlapLimit: 1,
+          linkedRecords: 'interactions',
+          linkedLimit,
+        }),
+      );
+      const output = twin(result);
+      expect(output.linked.records).toHaveLength(limit);
+      expect(output.linked.records[0]).toEqual(interaction);
+      expect(output.linked.nextOffset).toBe(limit);
+      expect(result.structuredContent).toHaveProperty('totalCount', 2);
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(text(result)).toContain(notice);
+      expect(notice).toContain('AI-generated');
+      expect(notice.includes('clamped')).toBe(linkedLimit === 201);
+      const calls = [...notice.matchAll(/Continue with interpro_get_entry (\{[^}]+\})\./g)].map(
+        (match) => JSON.parse(match[1] ?? ''),
+      );
+      expect(calls).toHaveLength(2);
+      expect(calls).toContainEqual(
+        expect.objectContaining({ overlapOffset: 1, linkedRecords: 'interactions' }),
+      );
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          overlapLimit: 1,
+          linkedRecords: 'interactions',
+          linkedOffset: limit,
+        }),
+      );
+    },
+  );
+  it('crosses PANTHER page boundaries and retains the complete subfamily rows', async () => {
+    const fetch = network([
+      detail(family),
+      list([subfamily(16)], '?cursor=one', 4),
+      list([subfamily(21), subfamily(25)], 'https://example.test/?cursor=two', 4),
+      list([subfamily(6)], null, 4),
+    ]);
+    const result = await settle(
+      runToolContract(interproGetEntry, {
+        accession: family.accession,
+        linkedRecords: 'subfamilies',
+        linkedLimit: 2,
+        linkedOffset: 2,
+      }),
+    );
+    expect(twin(result).linked).toEqual({
+      kind: 'subfamilies',
+      total: 4,
+      offset: 2,
+      limit: 2,
+      returned: 2,
+      hasMore: false,
+      records: [subfamily(25), subfamily(6)],
+    });
+    expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual(
+      ['', '&cursor=one', '&cursor=two'].map(
+        (suffix) =>
+          `https://www.ebi.ac.uk/interpro/api/entry/panther/PTHR11447/?subfamilies=&page_size=200${suffix}`,
+      ),
+    );
+  });
+  it.each(['pathways', 'interactions', 'subfamilies'])(
+    'accepts 204 for %s only after detail',
+    async (linkedRecords) => {
+      const target = linkedRecords === 'subfamilies' ? family : entry;
+      const fetch = network([
+        detail(target),
+        new Response(null, { status: 204 }),
+        new Response(null, { status: 204 }),
+        new Response(null, { status: 410 }),
+      ]);
+      const call = () =>
+        settle(runToolContract(interproGetEntry, { accession: target.accession, linkedRecords }));
+      expect(twin(await call()).linked).toMatchObject({ total: 0, records: [], hasMore: false });
+      failure(await call(), 'entry_not_found', interproGetEntry);
+      failure(await call(), 'entry_withdrawn', interproGetEntry);
+      expect(fetch).toHaveBeenCalledTimes(4);
+    },
+  );
+  it.each(['pathways', 'interactions', 'subfamilies'])(
+    'keeps a verified entry distinct from rejected %s reads',
+    async (linkedRecords) => {
+      const target = linkedRecords === 'subfamilies' ? family : entry;
+      const fetch = network([
+        detail(target),
+        new Response(null, { status: 404 }),
+        detail(target),
+        new Response(null, { status: 410 }),
+        detail(target),
+        Response.json({ Error: 1040 }, { status: 404 }),
+        new Response(null, { status: 204 }),
+        new Response(null, { status: 404 }),
+      ]);
+      const call = () =>
+        settle(runToolContract(interproGetEntry, { accession: target.accession, linkedRecords }));
+      for (const status of [404, 410]) {
+        const result = await call();
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32000,
+            data: {
+              reason: 'upstream_rejected',
+              status,
+              retryable: false,
+              recovery: { hint: expect.stringContaining('omit linkedRecords') },
+            },
+          },
+        });
+        expect(text(result)).toContain('omit linkedRecords');
+        expect(text(result)).not.toContain('withdrawn');
+      }
+      expect(twin(await call()).linked.total).toBe(0);
+      failure(await call(), 'entry_not_found', interproGetEntry);
+      expect(fetch).toHaveBeenCalledTimes(8);
+    },
+  );
+  it.each([{ linkedOffset: 0 }, { linkedLimit: 1, linkedRecords: ' ' }])(
+    'requires the linked selector for %j',
+    async (args) => {
+      const fetch = network([]);
+      failure(
+        await settle(runToolContract(interproGetEntry, { accession: entry.accession, ...args })),
+        'linked_records_required',
+        interproGetEntry,
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    { linkedOffset: -1 },
+    { linkedOffset: 0.5 },
+    { linkedOffset: Number.MAX_SAFE_INTEGER + 1 },
+    { linkedLimit: 0 },
+    { linkedLimit: 1.5 },
+    { linkedRecords: 'unknown' },
+  ])('rejects invalid linked input %j', async (args) => {
+    const fetch = network([]);
+    const result = await settle(
+      runToolContract(interproGetEntry, {
+        accession: entry.accession,
+        linkedRecords: 'pathways',
+        ...args,
+      }),
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it.each(['IPR011615', null, 'IPR011615\nextra'])(
+    'suggests only a valid integrating accession (%s)',
+    async (integrated) => {
+      const fetch = network([detail({ ...summary, integrated })]);
+      const result = await settle(
+        runToolContract(interproGetEntry, {
+          accession: summary.accession,
+          linkedRecords: 'interactions',
+        }),
+      );
+      failure(result, 'linked_records_unsupported', interproGetEntry);
+      expect(text(result).includes('IPR011615')).toBe(integrated === 'IPR011615');
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('rejects a subfamily listing on an InterPro entry', async () => {
+    network([detail(entry)]);
+    failure(
+      await settle(
+        runToolContract(interproGetEntry, {
+          accession: entry.accession,
+          linkedRecords: 'subfamilies',
+        }),
+      ),
+      'linked_records_unsupported',
+      interproGetEntry,
+    );
+  });
+  it.each([
+    ['pathways', [{ metadata: entry }]],
+    ['pathways', [{ pathways: { reactome: [{}] } }]],
+    ['interactions', [{ interactions: [{ intact_id: 'EBI-1' }] }]],
+    ['subfamilies', [{ metadata: family }]],
+    ['subfamilies', [{ results: [{ metadata: family }], next: null, previous: null, count: 1 }]],
+    [
+      'subfamilies',
+      [
+        {
+          results: [{ metadata: { ...family, accession: 'PTHR10000:SF10' } }],
+          next: null,
+          previous: null,
+          count: 1,
+        },
+      ],
+    ],
+    ['subfamilies', [{ results: [subfamily(16)], next: null, previous: null, count: 2 }]],
+    [
+      'subfamilies',
+      [16, 21, 25].map((id, i) => ({
+        results: [subfamily(id)],
+        next: i === 1 ? '?cursor=b' : '?cursor=a',
+        previous: null,
+        count: 4,
+      })),
+    ],
+  ] as const)('fails malformed or looping %s lists', async (linkedRecords, responses) => {
+    const target = linkedRecords === 'subfamilies' ? family : entry;
+    network([detail(target), ...responses.map((value) => Response.json(value))]);
+    failure(
+      await settle(
+        runToolContract(interproGetEntry, { accession: target.accession, linkedRecords }),
+      ),
+      'upstream_shape_invalid',
+      interproGetEntry,
+    );
+  });
+});
+
 describe('entry metadata contracts', () => {
+  it('keeps raw provenance and counters without fetching linked records by default', async () => {
+    const metadata = {
+      accession: 'IPR050088',
+      source_database: 'interpro',
+      counters: { interactions: 2 },
+      is_llm: true,
+      is_reviewed_llm: true,
+      is_updated_llm: false,
+      description: [
+        { text: '<p>First.</p>', llm: false },
+        { text: 'Second.', llm: true, checked: false },
+      ],
+    };
+    const fetch = network([detail(metadata)]);
+    const output = twin(
+      await settle(runToolContract(interproGetEntry, { accession: 'IPR050088' })),
+    );
+    expect(output.entry).toEqual({ ...metadata, descriptionText: 'First.\n\nSecond.' });
+    expect(output).not.toHaveProperty('linked');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[0]).toBe(
+      'https://www.ebi.ac.uk/interpro/api/entry/interpro/IPR050088/',
+    );
+  });
   it('retains captured InterPro overlap record shapes with no paging and explicit paging', async () => {
     const overlaps = [
       { accession: 'IPR003439', name: 'ABC transporter-like, ATP-binding domain', type: 'domain' },
@@ -2103,10 +2695,10 @@ describe('clan relationship slices', () => {
     expect(args).toBeUndefined();
     expect(offsets).toEqual([0, 450, 900, 1350, 1800, 2250, 2700, 3150]);
     // Nodes arrive in accession order, links ordered by source, target, then method.
-    expect(nodes).toEqual(graph.nodes);
-    expect(links).toEqual(links.toSorted(byLinkKey));
+    deepStrictEqual(nodes, graph.nodes);
+    deepStrictEqual(links, links.toSorted(byLinkKey));
     // Every upstream record exactly once, whole and verbatim, including the unreferenced node.
-    expect(canonical(links)).toEqual(canonical(graph.links));
+    deepStrictEqual(canonical(links), canonical(graph.links));
     expect(nodes.at(-1)?.accession).toBe('PF01199');
     expect(fetch).toHaveBeenCalledTimes(1 + offsets.length);
   });
@@ -2229,7 +2821,7 @@ describe('clan relationship slices', () => {
       hasMore: true,
       nextOffset: 5000,
     });
-    expect(clampedOutput.clan.relationships.links).toEqual(sortedLinks.slice(0, 4414));
+    deepStrictEqual(clampedOutput.clan.relationships.links, sortedLinks.slice(0, 4414));
     const clampNotice = (clamped.structuredContent as { notice: string }).notice;
     expect(clampNotice).toContain('Requested relationshipLimit 20000 was clamped to 5000.');
     expect(clampNotice).not.toContain('may rise');

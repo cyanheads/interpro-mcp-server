@@ -49,6 +49,41 @@ describe('interpro_list_reference contract', () => {
     },
   );
 
+  it.each(['databases', 'accession_patterns'] as const)(
+    'advertises exactly one source per PROSITE and CDD accession in %s',
+    async (topic) => {
+      const { definition } = await setup();
+      const result = await runToolContract(definition, { topic });
+      const { items } = result.structuredContent as {
+        items: { sourceDatabase?: string; accessionPattern: string }[];
+      };
+      for (const [database, accessions] of Object.entries({
+        profile: [
+          'PS01031',
+          'PS01033',
+          'PS01124',
+          'PS01178',
+          'PS01179',
+          'PS01180',
+          'PS01225',
+          'PS50011',
+        ],
+        prosite: ['PS00107', 'PS01000', 'PS40000', 'PS60000'],
+        cdd: ['CD08367', 'SD00044'],
+      })) {
+        for (const accession of accessions) {
+          const sources = items.filter(
+            (item) => item.sourceDatabase && new RegExp(item.accessionPattern, 'i').test(accession),
+          );
+          expect(
+            sources.map((item) => item.sourceDatabase),
+            accession,
+          ).toEqual([database]);
+        }
+      }
+    },
+  );
+
   it('lists the taxonomy root as all organisms ahead of the nine unchanged common examples', async () => {
     const { definition, fetch } = await setup();
     const result = await runToolContract(definition, { topic: 'taxa' });

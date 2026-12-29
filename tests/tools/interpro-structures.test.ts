@@ -149,7 +149,7 @@ describe('interpro_get_structure_domains first segment', () => {
       Response.json(fixture('detail1tsr')),
       Response.json(fixture('list1tsr')),
     ]);
-    const result = await call({ pdbId: '1tsr', limit: 12 });
+    const result = await call({ pdbId: '1tsr', limit: 12, includeSequence: true });
     const output = twin(result);
     const [detail, list] = urls(fetch);
     expect(detail?.pathname).toBe('/interpro/api/structure/pdb/1tsr/');
@@ -472,6 +472,86 @@ describe('interpro_get_structure_domains first segment', () => {
   );
 });
 
+it('projects only mapping coordinates from recovery even when the raw chain carries a sequence', async () => {
+  const row = mappedProtein('A');
+  const raw = row.structures.map((record) => ({ ...record, sequence: 'MEEP', sequence_length: 4 }));
+  network([Response.json(recentDetail()), none(), page([{ ...row, structures: raw }])]);
+  const result = await call({ pdbId: '10ax' });
+  expect(twin(result).proteinMappings).toEqual([
+    { proteinAccession: 'Q8NB12', chain: 'A', structure_protein_locations: [locations] },
+  ]);
+  expect(text(result)).not.toContain('MEEP');
+  expect(notice(result)).not.toContain('includeSequence');
+});
+
+describe('structure map filters and chain projection', () => {
+  it('keeps filters through upstream pages and toggles sequences outside cursor scope', async () => {
+    const one = synthetic('cd08367');
+    const two = synthetic('cd08368');
+    const fetch = network([
+      Response.json(fixture('detail1tsr')),
+      page([one], 'next', 2),
+      page([two], null, 2),
+    ]);
+    const input = {
+      pdbId: '1TSR',
+      chain: 'B',
+      sourceDatabase: 'cdd',
+      entryType: 'domain',
+      limit: 1,
+    } as const;
+    const first = await call({ ...input, includeSequence: true });
+    const output = twin(first);
+    expect(output.structures[0].record.sequence).toBe('M'.repeat(1_000));
+    expect(notice(first)).toContain('"includeSequence":true');
+    expect(notice(first)).toContain('"entryType":"domain"');
+    const cursor = output.coverage.nextCursor;
+    failure(await call({ ...input, sourceDatabase: 'pfam', cursor }), 'invalid_cursor');
+    failure(await call({ ...input, entryType: undefined, cursor }), 'invalid_cursor');
+    const last = await call({ ...input, cursor });
+    const resumed = twin(last);
+    expect(resumed.coverage).toMatchObject({ totalMatches: 2, returnedMatches: 1, hasMore: false });
+    expect(resumed.structures[0].record).not.toHaveProperty('sequence');
+    expect(resumed.structures[0].record.sequence_length).toBe(two.structures[0].sequence_length);
+    expect(notice(last)).toContain('includeSequence: true');
+    expect(text(last)).toContain(notice(last));
+    for (const url of urls(fetch).slice(1)) {
+      expect(url.pathname).toBe('/interpro/api/entry/cdd/structure/pdb/1tsr/B/');
+      expect(url.searchParams.get('type')).toBe('domain');
+    }
+    expect(urls(fetch)[2]?.searchParams.get('cursor')).toBe('next');
+  });
+
+  it('skips recovery only on filtered misses and verifies targets and chain case first', async () => {
+    const fetch = network([
+      Response.json(recentDetail()),
+      none(),
+      Response.json(recentDetail()),
+      none(),
+    ]);
+    const result = await call({ pdbId: '10ax', entryType: 'family' });
+    expect(twin(result).matches).toEqual([]);
+    expect(notice(result)).toContain('family');
+    expect(notice(result)).not.toContain('includeSequence');
+    expect(urls(fetch)[1]?.pathname).toBe('/interpro/api/entry/all/structure/pdb/10ax/');
+    failure(await call({ pdbId: '10ax', chain: 'a', sourceDatabase: 'pfam' }), 'chain_not_found');
+    failure(await call({ pdbId: '0zzz', sourceDatabase: 'pfam' }), 'structure_not_found');
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps sparse chain fields untouched without an omission notice', async () => {
+    const list = fixture('list1tsr');
+    const record = list.results[0].structures[0];
+    delete record.sequence;
+    delete record.sequence_length;
+    list.results[0].structures = [record];
+    network([Response.json(fixture('detail1tsr')), page([list.results[0]])]);
+    const result = await call({ pdbId: '1tsr', entryType: '', sourceDatabase: ' ' });
+    expect(twin(result).structures[0].record).toEqual(record);
+    expect(notice(result)).toBe('');
+  });
+});
+
 describe('chain selection', () => {
   it('reads the native chain block, returning only that chain', async () => {
     const fetch = network([
@@ -528,7 +608,7 @@ describe('chain selection', () => {
 describe('variable-shape upstream chain records', () => {
   it('keeps 3eml discontinuous fragments, null author bounds, null protein locations, and two proteins', async () => {
     network([Response.json(fixture('detail3eml')), Response.json(fixture('list3eml'))]);
-    const output = twin(await call({ pdbId: '3eml' }));
+    const output = twin(await call({ pdbId: '3eml', includeSequence: true }));
     const upstream: Json[] = fixture('list3eml').results;
     expect(output.structures.map((row: Json) => row.record)).toEqual(
       upstream.flatMap((row) => row.structures),
@@ -554,7 +634,7 @@ describe('variable-shape upstream chain records', () => {
 
   it('passes 6zj3 unmapped chains through unchanged: null protein, null residue maps, empty protein locations', async () => {
     network([Response.json(fixture('detail6zj3')), Response.json(fixture('list6zj3'))]);
-    const result = await call({ pdbId: '6zj3' });
+    const result = await call({ pdbId: '6zj3', includeSequence: true });
     const output = twin(result);
     for (const { record } of output.structures)
       expect(record).toMatchObject({
@@ -590,7 +670,7 @@ describe('variable-shape upstream chain records', () => {
 describe('the 20-record nesting limit', () => {
   it('flags every 3j3q match that carries 20 chain records and names chain in the notice', async () => {
     network([Response.json(fixture('detail3j3q')), Response.json(fixture('list3j3q'))]);
-    const result = await call({ pdbId: '3j3q' });
+    const result = await call({ pdbId: '3j3q', includeSequence: true });
     const output = twin(result);
     expect(output.structure.chains).toHaveLength(1356);
     expect(
@@ -624,7 +704,7 @@ describe('the 20-record nesting limit', () => {
       Response.json(fixture('detail3j3q')),
       Response.json(fixture('list3j3qz')),
     ]);
-    const result = await call({ pdbId: '3j3q', chain: 'z' });
+    const result = await call({ pdbId: '3j3q', chain: 'z', includeSequence: true });
     const output = twin(result);
     expect(urls(fetch)[1]?.pathname).toBe('/interpro/api/entry/all/structure/pdb/3j3q/z/');
     expect(output.structures.map((row: Json) => row.record.chain)).toEqual(['z', 'z']);
@@ -842,7 +922,7 @@ describe('segments and cursors', () => {
     const big = synthetic('PF00870', 100_001);
     const small = synthetic('PF00871');
     network([Response.json(fixture('detail4v6x')), page([big, small])]);
-    const result = await call({ pdbId: '4v6x' });
+    const result = await call({ pdbId: '4v6x', includeSequence: true });
     expect(accessions(twin(result))).toEqual(['PF00870', 'PF00871']);
     expect(result.structuredContent).not.toHaveProperty('notice');
   });

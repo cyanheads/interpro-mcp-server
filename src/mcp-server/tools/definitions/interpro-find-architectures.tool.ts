@@ -20,6 +20,7 @@ import {
   idleRead,
 } from '@/services/interpro/interpro-service.js';
 import {
+  ARCHITECTURE_DESCRIPTION,
   JsonObjectSchema,
   JsonValueSchema,
   listSchema,
@@ -55,7 +56,7 @@ const Query = z.object({
 });
 const Architecture = z
   .object({
-    ida: z.string().describe('InterPro architecture composition string.'),
+    ida: z.string().describe(ARCHITECTURE_DESCRIPTION),
     ida_id: z
       .string()
       .regex(/^[a-f0-9]{40}$/)

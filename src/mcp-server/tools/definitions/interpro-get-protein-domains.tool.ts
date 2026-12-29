@@ -14,7 +14,14 @@ import {
 import { formatInterpro, normalizeImages } from '@/services/interpro/format.js';
 import { getInterproService } from '@/services/interpro/interpro-service.js';
 import {
+  matchFilterInputs,
+  matchFilterNotice,
+  matchFilters,
+} from '@/services/interpro/match-filters.js';
+import { resolveProtein } from '@/services/interpro/resolve-protein.js';
+import {
   detailSchema,
+  EntryTypeSchema,
   ExtraFeaturesSchema,
   IsoformListSchema,
   IsoformMetadataSchema,
@@ -26,6 +33,7 @@ import {
   ProteinMetadataSchema,
   ProteinOrIsoformAccessionSchema,
   ResidueAnnotationsSchema,
+  SourceDatabaseSchema,
 } from '@/services/interpro/schemas.js';
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
@@ -39,6 +47,8 @@ const MAX_LIMIT = 200;
 const IsoformCountSchema = z.object({ counters: z.object({ isoforms: z.number() }) });
 
 const SelectionSchema = z.object({
+  sourceDatabase: SourceDatabaseSchema.optional().describe('Applied signature database filter.'),
+  entryType: EntryTypeSchema.optional().describe('Applied entry type filter.'),
   residuePosition: z
     .number()
     .int()
@@ -57,7 +67,7 @@ const CoverageSchema = z.object({
     .int()
     .nonnegative()
     .describe(
-      'Upstream unfiltered total match count; extra-feature-only and residue-rule-only segments repeat the count reported by the match list.',
+      'Total signature matches after database and entry type filters, before residue selection. Extra-feature-only and residue-rule-only segments repeat this count.',
     ),
   scannedMatches: z
     .number()
@@ -187,11 +197,12 @@ function byCoordinate(left: Match, right: Match): number {
 export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
   title: 'Map protein domains',
   description:
-    'Retrieve InterPro and member-signature matches on a UniProt protein or one of its isoforms, preserving every location and discontinuous fragment. Optionally select records covering a residue; for canonical proteins, also include extra predicted features and functional residue rules with provenance. Each segment holds up to limit whole records in order: matches, requested extras, then requested residue rules sorted by key. The first segment carries protein metadata, and for a canonical protein with isoforms their accessions; continue coverage.nextCursor until hasMore is false.',
+    'Retrieve InterPro and member-signature matches on a UniProt protein or one of its isoforms, preserving every location and discontinuous fragment. Filter matches by sourceDatabase or entryType, or both. Optionally select records covering a residue. Canonical proteins also support extra predicted features and functional residue rules with provenance, independent of signature filters. Each segment holds up to limit whole records in order of matches, requested extras, then requested residue rules sorted by key. The first segment carries protein metadata and, for a canonical protein with isoforms, their accessions. Continue coverage.nextCursor until hasMore is false.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:interpro_get_protein_domains:read'],
   input: z.object({
     accession: ProteinOrIsoformAccessionSchema,
+    ...matchFilterInputs,
     residuePosition: z
       .number()
       .int()
@@ -225,7 +236,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
         'Positive integer segment size in whole records (matches, then requested extras and residue rules); values above 200 are clamped to 200 with a notice; defaults to 20.',
       ),
     cursor: optionalString(z.string().trim().max(4096)).describe(
-      'Opaque coverage.nextCursor with unchanged accession, residuePosition, includeExtraFeatures, and includeResidueAnnotations; limit and includeSequence may change.',
+      'Opaque coverage.nextCursor with unchanged protein, sourceDatabase, entryType, residuePosition, includeExtraFeatures, and includeResidueAnnotations; limit and includeSequence may change.',
     ),
   }),
   output: z.object({
@@ -259,7 +270,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
       'Whole selected residue rules sorted by key; {} means the stage was reached with no selected rules. Omitted when unrequested or unreached.',
     ),
     selection: SelectionSchema.describe(
-      'Applied residue, extra-feature, and residue-rule selection.',
+      'Applied signature filters, residue, extra-feature, and residue-rule selection.',
     ),
     coverage: CoverageSchema.describe(
       'Where this segment sits in the protein map: matches, requested extra features, then requested residue rules.',
@@ -283,7 +294,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'The shared fifty-second deadline expires across protein or isoform metadata, match pages, extra features, residue rules, and the isoform list.',
+      when: 'The shared fifty-second deadline expires across name resolution, protein or isoform metadata, match pages, extra features, residue rules, and the isoform list.',
       retryable: true,
       recovery:
         'Retry interpro_get_protein_domains after waiting; omit optional annotations when they are not needed.',
@@ -304,7 +315,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
       when: 'InterPro reports a withdrawn record with HTTP 410.',
       retryable: false,
       recovery:
-        'Call interpro_search_entries for a current replacement; consult interpro_list_reference with topic databases for source names.',
+        'Check UniProt for a current replacement accession, then retry interpro_get_protein_domains.',
       thrownBy: 'service',
     },
     {
@@ -320,7 +331,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     {
       reason: 'protein_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Canonical protein detail returns HTTP 204 or 404.',
+      when: 'UniProt entry name lookup or canonical protein detail returns HTTP 204 or 404.',
       retryable: false,
       recovery:
         'Use a canonical UniProt accession returned by interpro_find_proteins_by_domain, then retry interpro_get_protein_domains.',
@@ -353,7 +364,13 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     },
   ],
   async handler(input, ctx) {
-    const { accession, notice: accessionNotice } = input.accession;
+    const service = getInterproService();
+    const call = service.begin(ctx);
+    const { accession, notice: accessionNotice } = await resolveProtein(
+      service,
+      call,
+      input.accession,
+    );
     /** The canonical accession an isoform belongs to; the accession itself when canonical. */
     const canonical = accession.replace(/-[0-9]+$/, '');
     const isoform = canonical !== accession;
@@ -365,7 +382,9 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
       );
     const limit = Math.min(input.limit, MAX_LIMIT);
     const residue = input.residuePosition;
+    const filters = matchFilters(input);
     const selection = {
+      ...filters,
       ...(residue !== undefined ? { residuePosition: residue } : {}),
       includeExtraFeatures: input.includeExtraFeatures,
       ...(input.includeResidueAnnotations ? { includeResidueAnnotations: true as const } : {}),
@@ -384,8 +403,6 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     const resumed = start !== undefined;
     const covers = (locations: readonly Location[]) =>
       residue === undefined || contains(locations, residue);
-    const service = getInterproService();
-    const call = service.begin(ctx);
     /** The isoform's features as canonical match rows; absent for a canonical protein. */
     let isoformRows: Match[] | undefined;
     let protein: z.infer<typeof ProteinMetadataSchema> | z.infer<typeof IsoformMetadataSchema>;
@@ -401,10 +418,16 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
       if (!response.data)
         throw ctx.fail('upstream_shape_invalid', 'Isoform metadata response is missing.');
       const { features, ...record } = normalizeImages(response.data);
-      isoformRows = Object.values(features).map(({ locations, ...metadata }) => ({
-        metadata,
-        proteins: [{ accession: record.accession, entry_protein_locations: locations }],
-      }));
+      isoformRows = Object.values(features)
+        .filter(
+          (feature) =>
+            (!filters.sourceDatabase || feature.source_database === filters.sourceDatabase) &&
+            (!filters.entryType || feature.type === filters.entryType),
+        )
+        .map(({ locations, ...metadata }) => ({
+          metadata,
+          proteins: [{ accession: record.accession, entry_protein_locations: locations }],
+        }));
       protein = record;
       sourceUrl = response.sourceUrl;
     } else {
@@ -494,8 +517,8 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
         if (isoformRows) return { rows: isoformRows, count: isoformRows.length, next: null };
         const response = await service.request(
           call,
-          ['entry', 'all', 'protein', 'uniprot', accession],
-          { page_size: PAGE_SIZE, cursor },
+          ['entry', filters.sourceDatabase ?? 'all', 'protein', 'uniprot', accession],
+          { page_size: PAGE_SIZE, cursor, type: filters.entryType },
           listSchema(MatchSchema),
           { continuation: cursor !== undefined },
         );
@@ -641,6 +664,12 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
     const notices =
       input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
     if (accessionNotice) notices.push(accessionNotice);
+    const filtered = filters.sourceDatabase || filters.entryType;
+    if (filtered) {
+      notices.push(matchFilterNotice(filters, totalMatches));
+      if (input.includeExtraFeatures || input.includeResidueAnnotations)
+        notices.push('These filters do not apply to extra features or residue rules.');
+    }
     if (coverage.nextCursor) {
       // Short of the limit, only the page read bound can have ended the segment.
       const reason =
@@ -649,6 +678,7 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
           : ` and reached the ${MAX_PAGES}-page read limit after ${coverage.scannedMatches} match records`;
       const nextCall = {
         accession,
+        ...filters,
         ...(residue !== undefined ? { residuePosition: residue } : {}),
         ...(input.includeExtraFeatures ? { includeExtraFeatures: true } : {}),
         ...(input.includeResidueAnnotations ? { includeResidueAnnotations: true } : {}),
@@ -665,7 +695,11 @@ export const interproGetProteinDomains = tool('interpro_get_protein_domains', {
             ? ''
             : ' No match was selected in this segment.'),
       );
-    else if (!coverage.returnedMatches)
+    else if (filtered && residue !== undefined && totalMatches && !coverage.returnedMatches)
+      notices.push(
+        'No filtered match contains this position. Annotation is not a clinical interpretation.',
+      );
+    else if (!filtered && !coverage.returnedMatches)
       notices.push(
         residue === undefined
           ? 'The protein has no returned signature matches. Annotation is not a clinical interpretation.'

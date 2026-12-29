@@ -104,6 +104,26 @@ describe('entry taxonomy', () => {
         },
       ],
     });
+  it('resumes a ranked listing with equivalent source and rank spellings in either direction', async () => {
+    const fetch = network([tree()]);
+    const mixed = { ...ranked, sourceDatabase: ' Pfam ', query: '', rank: ' PhYluM ' };
+    for (const [start, resume] of [
+      [ranked, mixed],
+      [mixed, ranked],
+    ] as const) {
+      const first = twin(await settle(runToolContract(taxonomy, { ...start, limit: 1 })));
+      expect(first).toMatchObject({
+        sourceDatabase: 'pfam',
+        rank: 'phylum',
+        page: { hasMore: true },
+      });
+      const last = twin(
+        await settle(runToolContract(taxonomy, { ...resume, cursor: first.page.nextCursor })),
+      );
+      expect(last.taxa).toMatchObject([{ taxId: '6073', rank: 'phylum' }]);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
   it('pages only real IDs through synthetic ranks and reuses the tree for different anchors and ranks', async () => {
     const fetch = network([tree()]);
     const first = twin(await settle(runToolContract(taxonomy, { ...ranked, limit: 1 })));
@@ -229,7 +249,28 @@ describe('entry taxonomy', () => {
     expect(twin(result)).not.toHaveProperty('page');
     expect(text(result)).toContain('unavailable');
   });
-  it('rejects a blank query even with a valid anchor', async () => {
+  it('treats an empty form selector as absent without changing the target rules', async () => {
+    const fetch = network([Response.json(root), list()]);
+    const accession = 'PF00870';
+    twin(await settle(runToolContract(taxonomy, { accession, taxonId: '1', query: '' })));
+    twin(await settle(runToolContract(taxonomy, { ...search, taxonId: '' })));
+    for (const pair of [
+      { taxonId: '' },
+      { taxonId: '', query: '' },
+      { taxonId: '1', query: 'danio' },
+    ]) {
+      failure(
+        await settle(runToolContract(taxonomy, { accession, ...pair })),
+        'invalid_target',
+        taxonomy,
+      );
+    }
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      filteredUrl('1'),
+      `${taxonBase}/entry/pfam/PF00870/?search=danio&page_size=1`,
+    ]);
+  });
+  it('rejects a whitespace-only query even with a valid anchor', async () => {
     const fetch = network([Response.json(root)]);
     for (const input of [{}, { taxonId: '1' }]) {
       const result = await settle(
@@ -579,7 +620,7 @@ describe('entry taxonomy', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each(['', '0', '12/34', '1'.repeat(11), -9606])(
+  it.each(['  ', '0', '12/34', '1'.repeat(11), -9606])(
     'rejects invalid taxon input %j before calling upstream',
     async (taxonId) => {
       const fetch = network([]);

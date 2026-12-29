@@ -5,20 +5,28 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { descriptionText } from '@/services/interpro/description-text.js';
+import { entryProvenance } from '@/services/interpro/entry-provenance.js';
 import {
   formatInterpro,
   normalizeImages,
   projectWikipediaThumbnails,
 } from '@/services/interpro/format.js';
 import { getInterproService } from '@/services/interpro/interpro-service.js';
+import {
+  LinkedKindSchema,
+  LinkedPageSchema,
+  linkedRecords,
+  MAX_LINKED_LIMIT,
+} from '@/services/interpro/linked-records.js';
 import { resolveEntry } from '@/services/interpro/routing.js';
 import {
   AccessionSchema,
   detailSchema,
   EntryDetailMetadataSchema,
   EntryMetadataSchema,
-  optionalString,
+  OptionalSourceDatabaseSchema,
   SourceDatabaseSchema,
+  vocabularyInput,
 } from '@/services/interpro/schemas.js';
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
@@ -65,14 +73,14 @@ const OverlapsPageSchema = z.discriminatedUnion('available', [
 export const interproGetEntry = tool('interpro_get_entry', {
   title: 'InterPro entry metadata',
   description:
-    'Retrieve one InterPro or member-database entry with full metadata by default, except that an overlaps_with array of more than 20 records returns its first 20 with overlapsPage and the continuation call. Select optional sections while retaining core and unknown metadata; overlapLimit and overlapOffset page whole overlap records in upstream order, and offsets are not a snapshot across calls.',
+    'Retrieve one InterPro or member-database entry with full metadata by default, except that an overlaps_with array of more than 20 records returns its first 20 with overlapsPage and the continuation call. Select optional sections while retaining core and unknown metadata. Page overlaps with overlapLimit and overlapOffset. Use linkedRecords for InterPro pathways or interactions, or PANTHER subfamilies. Offsets follow source order without a snapshot across calls.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:interpro_get_entry:read'],
   input: z.object({
     accession: AccessionSchema.describe(
       'InterPro or member-database entry accession, such as IPR011615 or PF00870; no URL syntax.',
     ),
-    sourceDatabase: optionalString(SourceDatabaseSchema).describe(
+    sourceDatabase: OptionalSourceDatabaseSchema.describe(
       'Database slug; inferred from standard accession prefixes when omitted.',
     ),
     includeThumbnail: z
@@ -104,6 +112,25 @@ export const interproGetEntry = tool('interpro_get_entry', {
       .describe(
         'Nonnegative safe integer offset of the first overlap record to return; defaults to zero. Pass overlapsPage.nextOffset to continue.',
       ),
+    linkedRecords: vocabularyInput(LinkedKindSchema.optional()).describe(
+      'Also list pathways or interactions for an InterPro entry, or subfamilies for a PANTHER family, independently of sections.',
+    ),
+    linkedLimit: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Whole linked records per page. Requires linkedRecords, defaults to 20 and clamps at 200 with notice.',
+      ),
+    linkedOffset: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Zero-based linked record offset. Requires linkedRecords, defaults to zero. Pass linked.nextOffset to continue.',
+      ),
   }),
   output: z.object({
     accession: z.string().describe('Canonical requested accession.'),
@@ -113,6 +140,9 @@ export const interproGetEntry = tool('interpro_get_entry', {
     ),
     url: z.string().describe('Canonical InterPro website URL.'),
     sourceUrl: z.string().describe('Official API source URL.'),
+    linked: LinkedPageSchema.optional().describe(
+      'Selected linked records, paged separately from overlap records.',
+    ),
     sections: z
       .array(SectionSchema.describe('Retained optional section.'))
       .optional()
@@ -136,10 +166,25 @@ export const interproGetEntry = tool('interpro_get_entry', {
       .string()
       .optional()
       .describe(
-        'Section selection, overlap page continuation or availability, and omitted Wikipedia thumbnail guidance.',
+        'Section selection, AI provenance, overlap and linked page guidance, and omitted Wikipedia thumbnails.',
       ),
   },
   errors: [
+    {
+      reason: 'linked_records_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'linkedLimit or linkedOffset was supplied without linkedRecords.',
+      retryable: false,
+      recovery: 'Select linkedRecords or omit linkedLimit and linkedOffset.',
+    },
+    {
+      reason: 'linked_records_unsupported',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The selected collection does not apply to this entry.',
+      retryable: false,
+      recovery:
+        'Use an InterPro accession for pathways or interactions, a PANTHER family for subfamilies, or omit linkedRecords and its paging arguments.',
+    },
     {
       reason: 'overlaps_not_selected',
       code: JsonRpcErrorCode.ValidationError,
@@ -187,7 +232,7 @@ export const interproGetEntry = tool('interpro_get_entry', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'The shared fifty-second budget expires while the entry request is retried.',
+      when: 'The shared fifty-second budget expires while reading detail or linked records.',
       retryable: true,
       recovery:
         'Repeat interpro_get_entry after waiting; sections and overlap paging do not shorten the upstream read.',
@@ -205,13 +250,17 @@ export const interproGetEntry = tool('interpro_get_entry', {
     ...UPSTREAM_ERRORS,
   ],
   async handler(input, ctx) {
+    const kind = input.linkedRecords;
+    if (!kind && (input.linkedLimit !== undefined || input.linkedOffset !== undefined))
+      throw ctx.fail('linked_records_required');
     const explicitPaging = input.overlapLimit !== undefined || input.overlapOffset !== undefined;
     if (explicitPaging && input.sections && !input.sections.includes('overlaps_with'))
       throw ctx.fail('overlaps_not_selected');
     const target = resolveEntry(input.accession, input.sourceDatabase);
     const service = getInterproService();
+    const call = service.begin(ctx);
     const response = await service.request(
-      service.begin(ctx),
+      call,
       ['entry', target.sourceDatabase, target.accession],
       {},
       detailSchema(EntryMetadataSchema),
@@ -220,6 +269,18 @@ export const interproGetEntry = tool('interpro_get_entry', {
     if (!response.data)
       throw ctx.fail('upstream_shape_invalid', 'Entry metadata response is missing.');
     const sourceMetadata = response.data.metadata;
+    if (kind === 'subfamilies') {
+      if (target.sourceDatabase !== 'panther' || !/^PTHR\d+$/.test(target.accession))
+        throw ctx.fail('linked_records_unsupported', 'Only PANTHER families list subfamilies.');
+    } else if (kind && target.sourceDatabase !== 'interpro') {
+      const integrated = sourceMetadata.integrated;
+      if (typeof integrated === 'string' && /^IPR\d{6}$/i.test(integrated))
+        throw ctx.fail(
+          'linked_records_unsupported',
+          `For ${kind}, use the integrating InterPro entry ${integrated}.`,
+        );
+      throw ctx.fail('linked_records_unsupported', `Only InterPro entries list ${kind}.`);
+    }
     const selected =
       input.sections === undefined
         ? undefined
@@ -232,7 +293,16 @@ export const interproGetEntry = tool('interpro_get_entry', {
           );
     const projected = { ...sourceMetadata };
     for (const section of omittedSections ?? []) delete projected[section];
-    const notices: string[] = [];
+    const notices = entryProvenance(projected);
+    const linkedLimit = Math.min(input.linkedLimit ?? 20, MAX_LINKED_LIMIT);
+    const overlapLimit = Math.min(input.overlapLimit ?? DEFAULT_OVERLAP_LIMIT, MAX_OVERLAP_LIMIT);
+    const continuationArgs = {
+      ...input,
+      ...target,
+      ...(selected && { sections: selected }),
+      ...(input.overlapLimit !== undefined && { overlapLimit }),
+      ...(input.linkedLimit !== undefined && { linkedLimit }),
+    };
     if (selected)
       notices.push(
         `Selected sections: ${JSON.stringify(selected)}; omitted source sections: ${JSON.stringify(omittedSections)}. Core and unknown metadata are retained.`,
@@ -242,7 +312,7 @@ export const interproGetEntry = tool('interpro_get_entry', {
     // A call without paging input pages only an array longer than one page; any other section stays whole.
     if (explicitPaging || (Array.isArray(overlaps) && overlaps.length > DEFAULT_OVERLAP_LIMIT)) {
       const offset = input.overlapOffset ?? 0;
-      const limit = Math.min(input.overlapLimit ?? DEFAULT_OVERLAP_LIMIT, MAX_OVERLAP_LIMIT);
+      const limit = overlapLimit;
       if (input.overlapLimit !== undefined && input.overlapLimit > limit)
         notices.push(`Requested overlapLimit ${input.overlapLimit} was clamped to ${limit}.`);
       if (overlaps === undefined || overlaps === null) {
@@ -275,9 +345,23 @@ export const interproGetEntry = tool('interpro_get_entry', {
           );
         if (hasMore)
           notices.push(
-            `Continue with interpro_get_entry ${JSON.stringify({ ...target, includeThumbnail: input.includeThumbnail, ...(selected ? { sections: selected } : {}), ...(input.overlapLimit === undefined ? {} : { overlapLimit: limit }), overlapOffset: nextOffset })}.`,
+            `Continue with interpro_get_entry ${JSON.stringify({ ...continuationArgs, overlapOffset: nextOffset })}.`,
           );
       }
+    }
+    const linked = kind
+      ? await linkedRecords(service, call, target, kind, input.linkedOffset ?? 0, linkedLimit)
+      : undefined;
+    if (linked) {
+      if (input.linkedLimit !== undefined && input.linkedLimit > linkedLimit)
+        notices.push(`Requested linkedLimit ${input.linkedLimit} was clamped to ${linkedLimit}.`);
+      notices.push(
+        `Linked page returned ${linked.returned} of ${linked.total} ${linked.kind} at offset ${linked.offset}.`,
+      );
+      if (linked.hasMore)
+        notices.push(
+          `Continue with interpro_get_entry ${JSON.stringify({ ...continuationArgs, linkedOffset: linked.nextOffset })}.`,
+        );
     }
     const { metadata, notice } = projectWikipediaThumbnails(
       projected,
@@ -296,6 +380,7 @@ export const interproGetEntry = tool('interpro_get_entry', {
       sourceUrl: response.sourceUrl,
       ...(selected ? { sections: selected, omittedSections } : {}),
       ...(overlapsPage ? { overlapsPage } : {}),
+      ...(linked && { linked }),
     };
   },
   format: formatInterpro,

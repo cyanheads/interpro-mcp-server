@@ -12,11 +12,13 @@ import {
 } from '@/services/interpro/cursors.js';
 import { formatInterpro } from '@/services/interpro/format.js';
 import { getInterproService } from '@/services/interpro/interpro-service.js';
+import { resolveProtein } from '@/services/interpro/resolve-protein.js';
 import { resolveEntry } from '@/services/interpro/routing.js';
 import {
   AccessionSchema,
   JsonValueSchema,
   listSchema,
+  OptionalSourceDatabaseSchema,
   optionalString,
   PageSchema,
   ProteinAccessionSchema,
@@ -27,6 +29,7 @@ import {
   EntryChainRecordSchema,
   EntryStructureRowSchema,
   NESTED_CHAIN_LIMIT,
+  omitChainSequences,
   PDB_ID_PATTERN,
   ProteinChainRecordSchema,
   ProteinStructureRowSchema,
@@ -103,26 +106,32 @@ export const interproFindStructures = tool('interpro_find_structures', {
   auth: ['tool:interpro_find_structures:read'],
   input: z.object({
     proteinAccession: optionalString(ProteinAccessionSchema).describe(
-      'Canonical UniProt accession, such as P04637, alone or in a single UniProt FASTA header such as >sp|P04637|P53_HUMAN; set this or entryAccession, never both.',
+      'UniProt entry name such as P53_HUMAN, or canonical accession such as P04637 alone or in a single FASTA header such as >sp|P04637|P53_HUMAN. Set this or entryAccession, never both.',
     ),
     entryAccession: optionalString(AccessionSchema).describe(
       'InterPro or member-database entry accession, such as IPR011615 or PF00870, whose matched PDB structures to list; set this or proteinAccession, never both.',
     ),
-    sourceDatabase: optionalString(SourceDatabaseSchema).describe(
+    sourceDatabase: OptionalSourceDatabaseSchema.describe(
       'Database slug for entryAccession, inferred from standard accession prefixes when omitted; not used with proteinAccession.',
     ),
     ...structureFilters,
     taxonId: taxonFilter,
+    includeSequence: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include chain sequences when supplied on entry-target pages. Defaults to false. Protein-target pages are unchanged.',
+      ),
     limit: z
       .number()
       .int()
       .min(1)
       .default(20)
       .describe(
-        'Positive integer page size in structures; values above 50 are clamped to 50 with a notice; defaults to 20. Entry-target rows carry each chain’s sequence, so their pages can run to hundreds of kilobytes.',
+        'Positive integer page size in structures; values above 50 are clamped to 50 with a notice; defaults to 20.',
       ),
     cursor: optionalString(z.string().trim().max(4096)).describe(
-      'Opaque page.nextCursor with the same target and filters; limit may change.',
+      'Opaque page.nextCursor with the same target and filters; limit and includeSequence may change.',
     ),
   }),
   output: z.object({
@@ -174,7 +183,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
               'Protein-target chain record, unchanged, with its pdbId.',
             ),
             EntryChainRecordSchema.extend({ pdbId }).describe(
-              'Entry-target chain record, unchanged, with its pdbId.',
+              'Entry-target chain record with its pdbId and sequence only on request.',
             ),
           ])
           .describe('One upstream chain record of a structure on this page.'),
@@ -195,7 +204,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     sourceUrls: z
       .array(z.string())
       .describe(
-        'Official API URLs this call read: the list page, then the target detail when the first page is empty.',
+        'Official API URLs this call read: optional name lookup, list page, then target detail when the first page is empty.',
       ),
   }),
   enrichment: {
@@ -218,7 +227,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     {
       reason: 'protein_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The first page is empty and the canonical protein detail returns HTTP 204 or 404.',
+      when: 'The UniProt entry name lookup or the canonical protein detail after an empty first page returns HTTP 204 or 404.',
       retryable: false,
       recovery:
         'Use a canonical UniProt accession returned by interpro_find_proteins_by_domain, then retry interpro_find_structures.',
@@ -272,7 +281,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'The shared fifty-second budget expires across the list page and the target detail.',
+      when: 'The shared fifty-second budget expires across name resolution, the list page and the target detail.',
       retryable: true,
       recovery:
         'Retry interpro_find_structures after waiting, with a smaller limit for a lighter page.',
@@ -298,36 +307,38 @@ export const interproFindStructures = tool('interpro_find_structures', {
       maxResolution,
       taxonId,
     } = input;
-    const target =
-      proteinAccession !== undefined && entryAccession === undefined && sourceDatabase === undefined
-        ? proteinTarget(proteinAccession.accession)
-        : entryAccession !== undefined && proteinAccession === undefined
-          ? entryTarget(entryAccession, sourceDatabase)
-          : undefined;
-    if (!target)
-      throw ctx.fail(
-        'invalid_target',
-        proteinAccession === undefined && entryAccession === undefined
-          ? 'Set proteinAccession or entryAccession.'
-          : entryAccession !== undefined
-            ? 'proteinAccession and entryAccession are exclusive; set exactly one.'
-            : 'sourceDatabase applies only beside entryAccession, never beside proteinAccession.',
-      );
-    if (taxonId !== undefined && proteinAccession !== undefined)
-      throw ctx.fail('invalid_target', 'taxonId applies only beside entryAccession.');
+    const service = getInterproService();
+    const call = service.begin(ctx);
+    const sourceUrls: string[] = [];
+    const limit = Math.min(input.limit, MAX_LIMIT);
+    const notices =
+      input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
+    let target: ReturnType<typeof proteinTarget | typeof entryTarget>;
+    if (proteinAccession) {
+      if (entryAccession)
+        throw ctx.fail(
+          'invalid_target',
+          'proteinAccession and entryAccession are exclusive; set exactly one.',
+        );
+      if (sourceDatabase)
+        throw ctx.fail(
+          'invalid_target',
+          'sourceDatabase applies only beside entryAccession, never beside proteinAccession.',
+        );
+      if (taxonId) throw ctx.fail('invalid_target', 'taxonId applies only beside entryAccession.');
+      const resolved = await resolveProtein(service, call, proteinAccession);
+      if (resolved.notice) notices.push(resolved.notice);
+      if (resolved.sourceUrl) sourceUrls.push(resolved.sourceUrl);
+      target = proteinTarget(resolved.accession);
+    } else if (entryAccession) target = entryTarget(entryAccession, sourceDatabase);
+    else throw ctx.fail('invalid_target', 'Set proteinAccession or entryAccession.');
     const filters = {
       ...(experimentType !== undefined ? { experimentType } : {}),
       ...(maxResolution !== undefined ? { maxResolution } : {}),
       ...(taxonId !== undefined ? { taxonId } : {}),
     };
     const query = { ...target.query, ...filters };
-    const limit = Math.min(input.limit, MAX_LIMIT);
-    const notices =
-      input.limit > limit ? [`Requested limit ${input.limit} was clamped to ${limit}.`] : [];
-    if (proteinAccession?.notice) notices.push(proteinAccession.notice);
     const cursor = decodeCursor(input.cursor, OPERATION, query);
-    const service = getInterproService();
-    const call = service.begin(ctx);
     const response = await service.request(
       call,
       [
@@ -346,7 +357,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
       listSchema(target.rows),
       { continuation: cursor !== undefined, missing: { ...target.missing, list: true } },
     );
-    const sourceUrls = [response.sourceUrl];
+    sourceUrls.push(response.sourceUrl);
     const rows = response.data?.results ?? [];
     // An unknown target and a target without structures both answer the first page with 204.
     if (!cursor && !rows.length) {
@@ -361,6 +372,7 @@ export const interproFindStructures = tool('interpro_find_structures', {
     const chains = rows.flatMap(({ row, records }) =>
       records.map((record) => Object.assign({}, record, { pdbId: row.metadata.accession })),
     );
+    if (entryAccession && !input.includeSequence) omitChainSequences(chains, notices);
     // A first-page 204 is an empty list; past the end of a continuation, upstream reports no total.
     const total = response.data?.count ?? (cursor ? undefined : 0);
     const page = {

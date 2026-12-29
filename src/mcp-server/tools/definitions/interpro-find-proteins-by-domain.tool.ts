@@ -15,10 +15,12 @@ import { getInterproService } from '@/services/interpro/interpro-service.js';
 import { resolveEntry } from '@/services/interpro/routing.js';
 import {
   AccessionSchema,
+  ARCHITECTURE_DESCRIPTION,
   defaultedString,
   JsonValueSchema,
   LocationSchema,
   listSchema,
+  OptionalSourceDatabaseSchema,
   optionalString,
   PageSchema,
   ProteinMetadataSchema,
@@ -71,7 +73,7 @@ const ProteinResultSchema = z
     }, 'A supplied is_fragment annotation must be boolean or null.')
       .optional()
       .describe(
-        'Native extra fields preserved verbatim. Pass a supplied ida_id as architectureId to select the same Pfam grouping. is_fragment is boolean when supplied, null or absent means unknown, and false means not annotated as a fragment rather than proof of a complete canonical sequence.',
+        `Native extra fields preserved verbatim. Pass a supplied ida_id as architectureId to select the same Pfam grouping. is_fragment is boolean when supplied, null or absent means unknown, and false means not annotated as a fragment rather than proof of a complete canonical sequence. With includeArchitecture, ida is the composition when supplied. ${ARCHITECTURE_DESCRIPTION}`,
       ),
     entries: z
       .array(
@@ -134,7 +136,7 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
     accession: AccessionSchema.describe(
       'InterPro or member-database entry accession, such as IPR011615 or PF00870; no URL syntax.',
     ),
-    sourceDatabase: optionalString(SourceDatabaseSchema).describe(
+    sourceDatabase: OptionalSourceDatabaseSchema.describe(
       'Entry database slug, inferred from standard accession prefixes when omitted.',
     ),
     taxonId: defaultedString(
@@ -159,6 +161,12 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       .optional()
       .describe(
         'Select fragment annotations: true for fragments, false for proteins not annotated as fragments; omit to include both. False does not establish sequence completeness.',
+      ),
+    includeArchitecture: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Request the readable Pfam composition in extra_fields.ida alongside ida_id. May change between pages. Null or absent means no composition was supplied.',
       ),
     architectureId: optionalString(
       z
@@ -360,7 +368,7 @@ export const interproFindProteinsByDomain = tool('interpro_find_proteins_by_doma
       {
         page_size: limit,
         cursor,
-        extra_fields: 'is_fragment,ida_id',
+        extra_fields: input.includeArchitecture ? 'is_fragment,ida_id,ida' : 'is_fragment,ida_id',
         is_fragment: query.isFragment,
         ida: input.architectureId,
       },

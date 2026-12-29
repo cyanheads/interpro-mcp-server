@@ -20,9 +20,11 @@ import {
   AccessionSchema,
   detailSchema,
   listSchema,
+  OptionalSourceDatabaseSchema,
   optionalString,
   PageSchema,
   SourceDatabaseSchema,
+  vocabularyInput,
 } from '@/services/interpro/schemas.js';
 import { UPSTREAM_ERRORS } from '@/services/interpro/upstream-errors.js';
 
@@ -105,7 +107,7 @@ export const interproGetEntryTaxonomy = tool(TOOL, {
     accession: AccessionSchema.describe(
       'InterPro or member-database entry accession, such as IPR011615 or PF00870.',
     ),
-    sourceDatabase: optionalString(SourceDatabaseSchema).describe(
+    sourceDatabase: OptionalSourceDatabaseSchema.describe(
       'Entry database slug, inferred from standard accession prefixes when omitted.',
     ),
     taxonId: z
@@ -117,7 +119,7 @@ export const interproGetEntryTaxonomy = tool(TOOL, {
       .describe(
         'Positive NCBI taxonomy identifier as a string, such as 9606 for humans or 1 for the root.',
       ),
-    rank: optionalString(RankSchema).describe(
+    rank: vocabularyInput(RankSchema.optional()).describe(
       'List this rank at or below taxonId in the reduced tree. Omit to walk immediate children.',
     ),
     query: SearchQuerySchema.optional().describe(

@@ -14,7 +14,7 @@ import {
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
-import { API_BASE } from './routing.js';
+import { API_BASE, EBI_SEARCH_PATH } from './routing.js';
 
 /** Maximum decoded response size, shared by native and injected transports. */
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -79,7 +79,8 @@ export const interproHttpFetch: InterproFetch = (url, init) =>
     const target = new URL(url);
     if (
       target.origin !== new URL(API_BASE).origin ||
-      !ALLOWED_PATH_PREFIXES.some((prefix) => target.pathname.startsWith(prefix))
+      (target.pathname !== EBI_SEARCH_PATH &&
+        !ALLOWED_PATH_PREFIXES.some((prefix) => target.pathname.startsWith(prefix)))
     ) {
       reject(
         serviceUnavailable('InterPro request left the fixed API origin.', {

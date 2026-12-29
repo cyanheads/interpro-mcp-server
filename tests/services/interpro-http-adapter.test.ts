@@ -69,6 +69,17 @@ describe('InterPro HTTP adapter', () => {
     expect(req.end.mock.calls[0]).toEqual([]);
   });
 
+  it('permits the exact EBI Search index path with a query', async () => {
+    const url = 'https://www.ebi.ac.uk/ebisearch/ws/rest/interpro7?query=p53';
+    const pending = interproHttpFetch(url, {});
+    const incoming = response(200);
+    req.emit('response', incoming);
+    incoming.complete = true;
+    incoming.emit('end');
+    await pending;
+    expect(String(native.request.mock.calls[0]?.[0])).toBe(url);
+  });
+
   it('closes a confirmation GET at 200 headers even if the body stalls', async () => {
     const pending = interproHttpFetch('https://www.ebi.ac.uk/interpro/api/entry/pfam/PF00870/', {
       confirm: true,
@@ -300,6 +311,9 @@ describe('InterPro HTTP adapter', () => {
 
   it.each([
     'https://evil.test/interpro/api/entry/',
+    'https://evil.test/ebisearch/ws/rest/interpro7',
+    'https://www.ebi.ac.uk/ebisearch/ws/rest/interpro7/other',
+    'https://www.ebi.ac.uk/ebisearch/ws/rest/interpro70',
     'https://www.ebi.ac.uk/private/',
     'https://www.ebi.ac.uk/Tools/services/rest/iprscan5/run',
     'https://www.ebi.ac.uk/Tools/services/rest/ncbiblast/run',

@@ -4,6 +4,10 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 
+/** Shared wording for the native composition string on both discovery tools. */
+export const ARCHITECTURE_DESCRIPTION =
+  "Pfam accessions in sequence order, separated by '-' with repeats retained. A ':' and InterPro accession follow an integrated domain.";
+
 /** JSON values retained verbatim from upstream records. */
 export const JsonValueSchema = z.json().describe('An unmodified JSON value.');
 /** An upstream object with every additional JSON field retained. */
@@ -56,6 +60,21 @@ export const optionalString = <T extends z.ZodType>(schema: T) =>
   z.preprocess(omitBlank, schema.optional());
 /** A blank string takes the `.default()` that `schema` declares, as an omitted one does. */
 export const defaultedString = <T extends z.ZodType>(schema: T) => z.preprocess(omitBlank, schema);
+/** Fold closed vocabulary inputs without changing the canonical schema used for output. */
+export const vocabularyInput = <T extends z.ZodType>(
+  schema: T,
+  casing: 'lower' | 'upper' = 'lower',
+) =>
+  z.preprocess((value) => {
+    if (typeof value !== 'string') return value;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    return casing === 'upper' ? trimmed.toUpperCase() : trimmed.toLowerCase();
+  }, schema);
+/** A blank database selector leaves the source unspecified. */
+export const OptionalSourceDatabaseSchema = vocabularyInput(SourceDatabaseSchema.optional());
+/** A blank entry type leaves the search unfiltered by category. */
+export const OptionalEntryTypeSchema = vocabularyInput(EntryTypeSchema.optional());
 /** Safe identifiers are encoded as a single path segment after validation. */
 export const AccessionSchema = z
   .string()
@@ -78,17 +97,31 @@ export const isAccession = (value: unknown): value is string =>
  */
 const UNIPROT_CANONICAL =
   '(?:[OPQopq][0-9][A-Za-z0-9]{3}[0-9]|[A-NR-Za-nr-z][0-9](?:[A-Za-z][A-Za-z0-9]{2}[0-9]){1,2})';
-/** Advertise the header as a string and keep only the validated accession for the handler. */
+/** InterPro's lookup must return a canonical accession, never another name or header. */
+export const ProteinLookupSchema = z.object({
+  endpoint: z.literal('protein'),
+  accession: z
+    .string()
+    .regex(new RegExp(`^${UNIPROT_CANONICAL}$`))
+    .toUpperCase(),
+});
+/** Reviewed names use a mnemonic, unreviewed names an accession. Neither is a stable ID. */
+const UNIPROT_NAME = `(?:[A-Za-z0-9]{1,5}|${UNIPROT_CANONICAL})_[A-Za-z0-9]{1,5}`;
+
+/** Only bare entry names need a lookup. A FASTA header's accession is authoritative. */
 function proteinAccessionInput(pattern: string, error: string) {
   return z
     .string()
     .trim()
     .regex(
-      new RegExp(String.raw`^(?:${pattern}|>?(?:sp|tr)\|${pattern}\|[A-Za-z0-9_]+(?:[ \t].*)?)$`),
+      new RegExp(
+        String.raw`^(?:${pattern}|${UNIPROT_NAME}|>?(?:sp|tr)\|${pattern}\|[A-Za-z0-9_]+(?:[ \t].*)?)$`,
+      ),
       { error },
     )
     .transform((value) => {
       const [, headerAccession] = value.split('|', 2);
+      if (!headerAccession && value.includes('_')) return { entryName: value.toUpperCase() };
       const accession = (headerAccession ?? value).toUpperCase();
       const notice =
         headerAccession === undefined
@@ -101,8 +134,8 @@ function proteinAccessionInput(pattern: string, error: string) {
 /** Canonical UniProt accessions exclude isoform suffixes, including inside headers. */
 export const ProteinAccessionSchema = proteinAccessionInput(
   UNIPROT_CANONICAL,
-  'Canonical UniProt accession required, such as P04637. Use interpro_get_protein_domains for an isoform such as P04637-2.',
-).describe('Canonical six- or ten-character UniProt accession, without an isoform suffix.');
+  'Canonical UniProt accession such as P04637 or entry name such as P53_HUMAN required. Use interpro_get_protein_domains for an isoform such as P04637-2.',
+).describe('Canonical UniProt accession or entry name, without an isoform suffix.');
 
 /**
  * A canonical UniProt accession, or an isoform of one: the canonical accession, a hyphen, and a
@@ -110,9 +143,9 @@ export const ProteinAccessionSchema = proteinAccessionInput(
  */
 export const ProteinOrIsoformAccessionSchema = proteinAccessionInput(
   `(?=[A-Za-z0-9-]{1,100}(?![A-Za-z0-9-]))${UNIPROT_CANONICAL}(?:-[1-9][0-9]*)?`,
-  'Expected a UniProt accession such as P04637, or an isoform such as P04637-2.',
+  'Expected a UniProt accession such as P04637, or an isoform such as P04637-2. A UniProt entry name such as P53_HUMAN also works.',
 ).describe(
-  'Canonical UniProt accession or isoform such as P04637-2, alone or in a single UniProt FASTA header such as >sp|P04637-2|P53_HUMAN.',
+  'UniProt entry name such as P53_HUMAN, or canonical or isoform accession such as P04637 or P04637-2, alone or in a single UniProt FASTA header such as >sp|P04637-2|P53_HUMAN.',
 );
 /** GO annotation returned by InterPro. */
 export const GoTermSchema = z
@@ -163,11 +196,21 @@ export const EntryMetadataSchema = z
   .catchall(JsonValueSchema);
 /** Detail-only output adds readable text without changing upstream description fields. */
 export const EntryDetailMetadataSchema = EntryMetadataSchema.extend({
+  is_llm: z
+    .boolean()
+    .nullish()
+    .describe(
+      'InterPro AI-generation flag for the entry, independent of description fragment flags.',
+    ),
+  is_reviewed_llm: z
+    .boolean()
+    .nullish()
+    .describe('Curator review status of an AI-generated entry. Missing or null means unknown.'),
   descriptionText: z
     .string()
     .optional()
     .describe(
-      'Readable description text decoded from source HTML fragments; absent without textual content.',
+      'Readable text decoded from source HTML fragments, absent without textual content. Check description[].llm and checked for each fragment, independently of is_llm and is_reviewed_llm on the entry.',
     ),
 });
 /** Complete location fragments retain discontinuity and arbitrary annotations. */

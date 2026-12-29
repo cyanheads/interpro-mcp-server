@@ -165,6 +165,67 @@ it('advertises and routes single UniProt FASTA headers with the existing cursor 
   expect(urls(fetch)[1]?.searchParams.get('cursor')).toBeTruthy();
 });
 
+it('resolves a name only after checking the target and resumes with a FASTA header', async () => {
+  const schema = z.toJSONSchema(definition.input, { io: 'input' }) as Json;
+  expect(new RegExp(schema.properties.proteinAccession.pattern).test('p53_human')).toBe(true);
+  const fetch = network([
+    Response.json({ endpoint: 'protein', source_database: 'reviewed', accession: 'P04637' }),
+    Response.json(fixture('proteinP04637Page1')),
+    none(),
+  ]);
+  const proteinAccession = ' p53_human ';
+  for (const conflict of [
+    { entryAccession: 'PF00870' },
+    { taxonId: '9606' },
+    { sourceDatabase: 'pfam' },
+  ])
+    failure(await call({ proteinAccession, ...conflict }), 'invalid_target');
+  expect(fetch).not.toHaveBeenCalled();
+  const first = await call({ proteinAccession });
+  const output = twin(first);
+  expect(output.query).toEqual({ proteinAccession: 'P04637' });
+  expect(notice(first)).toContain('P53_HUMAN');
+  expect(text(first)).toContain(notice(first));
+  expect(output.sourceUrls).toEqual(urls(fetch).map((url) => url.href));
+  const last = await call({
+    proteinAccession: 'sp|P04637|P53_HUMAN',
+    cursor: output.page.nextCursor,
+  });
+  expect(twin(last).page.hasMore).toBe(false);
+  expect(urls(fetch).map((url) => url.pathname)).toEqual([
+    '/interpro/api/utils/accession/P53_HUMAN/',
+    PROTEIN_ROUTE,
+    PROTEIN_ROUTE,
+  ]);
+});
+
+it('does not infer protein withdrawal from an entry name lookup failure', async () => {
+  const fetch = network([new Response(null, { status: 410 })]);
+  const result = await call({ proteinAccession: 'INS_HUMAN' });
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      code: -32000,
+      data: {
+        reason: 'upstream_rejected',
+        status: 410,
+        retryable: false,
+        recovery: { hint: expect.stringContaining('canonical UniProt accession') },
+      },
+    },
+  });
+  expect(text(result)).toContain('canonical UniProt accession');
+  expect(text(result)).not.toContain('withdrawn');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('reports an unknown name without guessing from its accession prefix', async () => {
+  const fetch = network([none()]);
+  failure(await call({ proteinAccession: 'A0A023HJ61_FOO' }), 'protein_not_found');
+  expect(urls(fetch).map((url) => url.pathname)).toEqual([
+    '/interpro/api/utils/accession/A0A023HJ61_FOO/',
+  ]);
+});
+
 describe('structure filters', () => {
   it('applies both modifiers on the protein route and emits decimal bounds', async () => {
     const fetch = network([none(), Response.json({ metadata: { accession: 'P04637' } })]);
@@ -589,6 +650,7 @@ describe('protein target', () => {
       'cursor',
       'entryAccession',
       'experimentType',
+      'includeSequence',
       'limit',
       'maxResolution',
       'proteinAccession',
@@ -599,9 +661,27 @@ describe('protein target', () => {
 });
 
 describe('entry target', () => {
+  it('omits only entry chain sequences and keeps opt-in outside cursor scope', async () => {
+    const list = fixture('entryPF00870Page1');
+    const row = list.results[0];
+    network([Response.json(list), only([row]), only([row])]);
+    const opening = await call({ entryAccession: 'PF00870' });
+    const first = twin(opening);
+    expect(first.chains).toEqual(
+      lifted(list, 'entries').map(({ sequence, ...rest }: Json) => rest),
+    );
+    expect(notice(opening)).toContain('includeSequence: true');
+    expect(text(opening)).toContain(notice(opening));
+    const next = { entryAccession: 'PF00870', cursor: first.page.nextCursor };
+    const full = await call({ ...next, includeSequence: true });
+    expect(twin(full).chains).toEqual(lifted({ results: [row] }, 'entries'));
+    expect(notice(full)).not.toContain('includeSequence');
+    expect(twin(await call(next)).chains[0]).not.toHaveProperty('sequence');
+  });
+
   it('lists the first PF00870 page with entry-route chain records in every numbering', async () => {
     const fetch = network([Response.json(fixture('entryPF00870Page1'))]);
-    const result = await call({ entryAccession: 'PF00870' });
+    const result = await call({ entryAccession: 'PF00870', includeSequence: true });
     const output = twin(result);
     const [list] = urls(fetch);
     expect(list?.pathname).toBe(ENTRY_ROUTE);
@@ -654,7 +734,7 @@ describe('entry target', () => {
 
   it('keeps 6zj3 unmapped chains SD and SE: null protein and length, empty protein locations', async () => {
     network([Response.json(fixture('entryCd00165With6zj3'))]);
-    const output = twin(await call({ entryAccession: 'cd00165', limit: 1 }));
+    const output = twin(await call({ entryAccession: 'cd00165', limit: 1, includeSequence: true }));
     expect(output.chains.map((record: Json) => record.chain)).toEqual(['SD', 'SE']);
     for (const record of output.chains)
       expect(record).toMatchObject({
