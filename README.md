@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/interpro-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/interpro-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/interpro-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/interpro-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/interpro-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/interpro-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -35,8 +35,8 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 
 | Tool | Description |
 |:---|:---|
-| `interpro_search_entries` | Find InterPro entries by GO annotation, or InterPro entries and member signatures by accession or name, entry type, or integrating accession |
-| `interpro_get_entry` | Read one entry's description, hierarchy, member signatures, GO terms, literature, cross-references, clan membership, and coverage counters |
+| `interpro_search_entries` | Find entries by name, accession, indexed keywords, entry type, GO annotation or integrating accession |
+| `interpro_get_entry` | Read one entry's description, hierarchy, member signatures, GO terms, literature, cross-references, clan membership, coverage counters, pathways, interactions and PANTHER subfamilies |
 | `interpro_get_entry_taxonomy` | Find taxa by name, list a rank under a taxon, or walk an entry’s filtered tree one level at a time |
 | `interpro_get_protein_domains` | Map a UniProt protein's or isoform's domains, families, repeats, and functional sites to sequence coordinates, optionally at one residue |
 | `interpro_get_clan` | Read a Pfam, CDD, or PIRSF set and page through its members, with optional member counters and relationship graph |
@@ -53,7 +53,9 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 ### `interpro_search_entries` <sub>tool</sub>
 
 - `sourceDatabase` (default `interpro`) plus optional `query` (1-300 characters), `entryType`, `goTerm` (`GO:0003677` form), `goCategory` (`P`, `F`, `C`), and `integratedInto` (an `IPR` accession, member databases only); no filter is required, so omitting all of them browses the database
-- Text search matches a case-insensitive substring of an accession, full name, or short name. Word order and punctuation matter. After an empty first page the tool can try one spelling with normalized punctuation, spaces or Greek letters (`P–loop` → `P-loop`). `query.query` shows the spelling used. If a phrase still misses, try one distinctive word
+- `query` matches a case-insensitive substring of an accession, full name, or short name. Word order and punctuation matter. After an empty first page the tool can try one spelling with normalized punctuation, spaces or Greek letters (`P–loop` → `P-loop`). `query.query` shows the spelling used. If a phrase still misses, try one distinctive word
+- Use `keywords` (1–300 characters) to search across indexed fields including names, descriptions and cross-references through [EMBL-EBI Search](https://www.ebi.ac.uk/ebisearch/). For example, `{"keywords":"p53 DNA-binding","sourceDatabase":"pfam","entryType":"domain"}` requires all three words. Punctuation separates words, and `AND`, `OR` and `NOT` count as words. Omit `query`, GO filters and `integratedInto`.
+- Keyword hits are relevance-ordered up to the first 100,000. They include `go_ids` when supplied. Read `interpro_get_entry` for short names, integration, descriptions and full GO annotations.
 - An empty first page with `integratedInto` checks the InterPro accession. Unknown or withdrawn targets return `entry_not_found` or `entry_withdrawn`. If the queue is busy or time runs out, a notice identifies any unverified target or spelling. Retry the search before changing filters.
 - `goTerm` and `goCategory` require `sourceDatabase: "interpro"`; choose one GO filter per call. Combining them fails before network access because upstream ignores the category when a term is supplied. For member signatures, search InterPro with the GO filter, then read `member_databases` with `interpro_get_entry` or search the member database with `integratedInto` set to the matching InterPro accession
 - Cursor-paged, positive integer `limit` capped at 100 (default 20); larger requests are clamped with a notice. Returns `entries`, `page` (`total`, `returned`, `limit`, `hasMore`, `nextCursor`), and the applied `query`; `page.limit` is the effective page size
@@ -62,11 +64,13 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 
 ### `interpro_get_entry` <sub>tool</sub>
 
-- `accession` required; `sourceDatabase` is inferred from standard accession prefixes when omitted. A set accession (`CL…`) fails as `entry_not_found` and points to `interpro_get_clan`
+- `accession` required; `sourceDatabase` is inferred from standard accession prefixes when omitted. A set accession (`CL…`) fails as `entry_not_found` and points to `interpro_get_clan`. Both PROSITE patterns and profiles have `PS01` accessions. Use `interpro_list_reference` with `topic: "accession_patterns"` to check the routes, including CDD `sd` identifiers.
 - Optional `sections` selects from `description`, `hierarchy`, `member_databases`, `go_terms`, `literature`, `cross_references`, `wikipedia`, `counters`, and `overlaps_with`. Core metadata and unknown upstream fields remain; omitted `sections` returns full detail
 - An `overlaps_with` array of more than 20 records returns its first 20 with `overlapsPage` and the continuation call; shorter arrays return whole. Positive integer `overlapLimit` sets the page size (values above 10,000 are clamped with a notice), and `overlapOffset` starts at zero, pages on its own at 20 per page, and advances using `overlapsPage.nextOffset`. Paging requires overlaps to be retained. Selection and omissions are disclosed; absent or null overlap data stays distinct from an empty list
 - Wikipedia thumbnails are omitted unless `includeThumbnail: true`, and a notice reports what was left out
 - `entry.descriptionText` adds readable text with paragraph, list, and table boundaries alongside the unchanged source `entry.description`, including its HTML and annotation flags. It is omitted when description is excluded or no readable text is supplied
+- A notice identifies AI-generated entries and retained description fragments. Review status is independent. For example, `IPR050111` has different review flags on the entry and its first description. Check `is_llm` and `is_reviewed_llm` on the entry and `llm` and `checked` on each fragment.
+- Set `linkedRecords` to `pathways` or `interactions` on an InterPro entry, or `subfamilies` on a PANTHER family. Use `sections: []` for core metadata and the selected list. Each pathway retains its database. `linkedLimit` defaults to 20 and clamps at 200. Start at `linkedOffset: 0` and pass `linked.nextOffset` to continue independently of overlap paging.
 - A withdrawn record fails as `entry_withdrawn` with its deletion date and short name
 
 ---
@@ -85,6 +89,8 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 ### `interpro_get_protein_domains` <sub>tool</sub>
 
 - UniProt `accession`: canonical (`P04637`) or an isoform, the canonical accession and a positive isoform number (`P04637-2`); optional `residuePosition` (1-based, inclusive) keeps every match with a fragment covering it, with all of that match's fragments intact; `includeExtraFeatures` adds predicted features such as disorder and transmembrane regions
+- A UniProt entry name such as `P53_HUMAN` resolves to a canonical accession before mapping. The result names the mapping. Gene symbols such as `TP53` require a separate lookup.
+- `sourceDatabase` and `entryType` restrict signature matches, including isoform matches. For example, `{"accession":"P53_HUMAN","sourceDatabase":"pfam","entryType":"domain"}` selects Pfam domains. Keep both selections unchanged when paging. Extra features and residue rules remain independent of those filters.
 - Also accepts one UniProt FASTA header line in `sp|ACC|NAME` or `tr|ACC|NAME` form with an optional leading `>` and an optional description separated by a space or tab. Use letters, digits, or underscores for the name and pass the header alone. The notice gives the extracted accession, and cursors work with either spelling of the same normalized accession.
 - `includeResidueAnnotations: true` adds `residueAnnotations`, the provider's functional rule annotations. A residue filter keeps each whole rule with any fragment covering the position, preserving descriptions, residue letters, locations, and provenance. Extra features and residue annotations are served for canonical accessions only; an isoform accession with either fails as `isoform_annotations_unavailable`
 - The first segment of a canonical protein that has isoforms lists their accessions in `isoforms`; pass one as `accession` to map that isoform, whose `protein` holds the isoform record and whose `url` is the canonical protein page. An isoform number InterPro does not hold fails as `isoform_not_found`
@@ -119,6 +125,7 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 - `accession` plus optional `sourceDatabase`; `taxonId` (NCBI, default `9606`; `1`, the taxonomy root, selects all organisms) and `reviewedOnly` (default `true`; `false` covers reviewed and unreviewed proteins) are echoed in `query`
 - Optional `isFragment` selects proteins annotated as fragments (`true`) or not annotated as fragments (`false`); omit it to include both. False does not establish sequence completeness. Explicit selections appear in `query` and must stay unchanged when following cursors
 - Optional `architectureId` accepts `extra_fields.ida_id` from a discovery row, `ida_id` from `interpro_find_architectures`, or `protein.ida_accession` from `interpro_get_protein_domains`: a 40-character hexadecimal identifier, normalized lowercase. Equality means the provider's Pfam architecture grouping, not equivalent function. Keep it unchanged when following cursors
+- `includeArchitecture: true` requests `extra_fields.ida`. Read the Pfam accessions in sequence order, separated by `-`. A colon introduces an integrated InterPro accession when present. Repeated domains stay in the string. This option can change between pages.
 - Cursor-paged, positive integer `limit` capped at 50 (default 20); larger requests are clamped with a notice, and `page.limit` is the effective size. All pages request `extra_fields.is_fragment` and `extra_fields.ida_id`. Missing or null values remain unknown. Ordinary rows keep the protein summary, matched entry locations and taxon lineage. Architecture-filtered rows use `detailAvailability` to distinguish unavailable entry/taxon details from actual empty arrays
 - Optional `proteomeId` (`UP` plus nine digits, case-insensitive, canonicalized uppercase; for example `protein.proteome` from `interpro_get_protein_domains`) intersects one UniProt proteome with every other selection. `taxonId` still applies, including its `9606` default, and a proteome returns proteins only when `taxonId` is its organism or an ancestor. Echoed in `query`; keep it unchanged when following cursors. Rows then carry the upstream `proteomes` array, and architecture rows add `detailAvailability.proteomes`
 - An empty first page checks the entry, any non-root taxon, and any supplied proteome. Missing selectors return `entry_not_found`, `taxon_not_found`, or `proteome_not_found`. A verified empty intersection suggests only ways to broaden the applied selection. An empty continuation can follow pages with matches. An upstream HTTP 204 continuation omits `page.total` and `totalCount` because InterPro supplies no count. Check `page.hasMore` and follow `page.nextCursor` when present.
@@ -128,21 +135,23 @@ Protein families, domains, repeats, and functional sites from [InterPro](https:/
 ### `interpro_get_structure_domains` <sub>tool</sub>
 
 - `pdbId` required: a four-character PDB ID such as `1tsr`, case-insensitive (`accession` is accepted as an alias); extended `pdb_0000…` IDs are not supported. Optional `chain` restricts the map to one protein chain, case-sensitive (`A` and `a` differ); nucleic-acid chains are not listed
+- Use `sourceDatabase` and `entryType` to restrict signature matches. A filtered empty map describes only that selection. Remove both filters to check for chain-to-UniProt mappings on a structure without entry annotations.
+- Set `includeSequence: true` for chain sequences in `structures[].record`. Omission preserves lengths when supplied and all coordinates. This flag may change between pages.
 - Each match lists its chain records in `structures`, joined by `entry`. A record carries locations in chain numbering (`start`/`end`, 1-based) beside author numbering (`auth_start`/`auth_end`, which can be `null` or skip), UniProt numbering, and the chain-to-UniProt residue map; `protein` is `null` for chains with no UniProt mapping
 - InterPro nests at most 20 chain records per match. `chainRecordLimitReached` flags a match at that limit, which may cover chains not returned; set `chain` to read one chain completely
 - Segments hold up to `limit` whole matches, each with all its chain records (default 10; values above 60 are clamped with a notice); follow `coverage.nextCursor` until `hasMore` is `false`, and `limit` may change between segments. A call reads at most four upstream requests, so a segment can end short of `limit` with a notice. The first segment carries `structure` (metadata, including the protein `chains`)
 - A DNA-only entry succeeds with no matches and a notice; an unknown or obsolete ID fails as `structure_not_found`, and a chain outside the structure's protein chains as `chain_not_found` with `availableChains`
-- When InterPro lists mapped proteins but no entry annotations, the first segment reports the available chain-to-UniProt mappings and their coverage. Follow the protein accession with `interpro_get_protein_domains`; `coverage.complete` refers to the structure match list
+- On an unfiltered map, when InterPro lists mapped proteins but no entry annotations, the first segment reports the available chain-to-UniProt mappings and their coverage. Follow the protein accession with `interpro_get_protein_domains`; `coverage.complete` refers to the structure match list
 
 ---
 
 ### `interpro_find_structures` <sub>tool</sub>
 
 - Set exactly one of `proteinAccession` (canonical UniProt) or `entryAccession` (InterPro or member signature, with `sourceDatabase` inferred from standard prefixes when omitted); anything else fails as `invalid_target`. Echoed in `query`
-- `proteinAccession` also accepts the single UniProt FASTA header form described for `interpro_get_protein_domains`. Use a canonical accession in the header. Isoforms receive the same canonical-accession recovery as a plain isoform input.
+- `proteinAccession` also accepts a UniProt entry name such as `P53_HUMAN` or the single UniProt FASTA header form described for `interpro_get_protein_domains`. Use a canonical accession in the header. Isoforms receive the same canonical-accession recovery as a plain isoform input.
 - Filter either target with `experimentType` (`x-ray`, `nmr`, `em`) or `maxResolution` (inclusive upper bound in ångströms). A bound excludes structures with unknown resolution. An entry target also accepts an NCBI `taxonId`. Keep the filters when following a cursor
 - Pages of PDB structures in PDB ID order, cursor-continued: positive integer `limit` clamped to 50 (default 20), with a notice. Each `structures` row carries `metadata` (the PDB ID as `metadata.accession`, experiment type, and resolution, which is `null` where InterPro records none, as for NMR and some EM structures); its chain records are in `chains`, joined by `pdbId`
-- A protein target's chain records map chain positions to UniProt positions, and their `accession` and `source_database` can be `null`. An entry target's records hold the entry's match locations in chain numbering beside author `auth_start`/`auth_end` and in UniProt numbering, with `protein` `null` on unmapped chains, and each carries the chain's sequence, so entry pages can run to hundreds of kilobytes at a large `limit`
+- A protein target's chain records map chain positions to UniProt positions, and their `accession` and `source_database` can be `null`. An entry target's records hold the entry's match locations in chain numbering beside author `auth_start`/`auth_end` and in UniProt numbering, with `protein` `null` on unmapped chains. Use `includeSequence: true` for `chains[].sequence` on entry targets. It can change between pages. Protein targets keep their usual mapping records.
 - InterPro nests at most 20 chain records per structure; `chainRecordLimitReached` flags a row at that limit, which may cover chains not returned. A row's `metadata.accession` and a record's case-sensitive chain go to `interpro_get_structure_domains` as `pdbId` and `chain`
 - A target with no structures is a success with a notice, as is an empty continuation page; an unknown protein is `protein_not_found`, and an unknown entry is `entry_not_found`
 
@@ -179,6 +188,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 InterPro-specific:
 
 - 15 database slugs (`interpro`, `pfam`, `prosite`, `profile`, `smart`, `cdd`, `panther`, `cathgene3d`, `ssf`, `ncbifam`, `hamap`, `prints`, `pirsf`, `sfld`, `antifam`) and 11 entry types, with the entry database inferred from standard accession prefixes and conflicting routes rejected locally
+- Database slugs, entry types, taxonomy ranks, experiment methods, GO categories and GO terms accept mixed case. PDB chains remain case-sensitive. An empty string for a taxonomy selector, structure taxon or experiment method has the same effect as omitting it. Taxonomy still requires exactly one of `taxonId` and `query`.
 - One process-wide request pacer for the InterPro API, starting at most one upstream request per second with up to three in flight, a 50-second budget per tool call covering pacing, retries, and every request, a 32-second bound on each attempt so InterPro's own long computations can answer, and a 4 MiB cap on upstream responses
 - Output size is the caller's count `limit` on every paged tool, clamped with a notice, rather than a byte budget
 - Sequence scanning checks the keyless Matches API for precalculated results before submitting an InterProScan 6 job, reuses a running job for a repeated sequence, and keeps finished results for 10 minutes so cursor pages do not download them again
@@ -253,7 +263,7 @@ When enabled, the server sends tool-call counts, failure types, latency, server 
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 

@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/interpro-mcp-server
 **Version:** 0.5.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -63,7 +63,7 @@ export const interproGetEntry = tool('interpro_get_entry', {
   auth: ['tool:interpro_get_entry:read'],
   input: z.object({
     accession: AccessionSchema.describe('InterPro or member-database entry accession, such as IPR011615 or PF00870; no URL syntax.'),
-    sourceDatabase: optionalString(SourceDatabaseSchema).describe('Database slug; inferred from standard accession prefixes when omitted.'),
+    sourceDatabase: OptionalSourceDatabaseSchema.describe('Database slug; inferred from standard accession prefixes when omitted.'),
     includeThumbnail: z.boolean().default(false).describe('Include each Wikipedia thumbnail image …'),
   }),
   output: z.object({ accession: z.string().describe('…'), entry: EntryMetadataSchema.describe('…'), /* … */ }),
@@ -100,7 +100,11 @@ The server publishes the `interpro-guide` skill as an MCP resource. The InterPro
 
 `interpro_get_entry_taxonomy` accepts `query` for name search or `taxonId` with optional `rank`. Only listings take `limit` and `cursor`. An anchor missing from the ranked tree leaves the listing unknown. With `taxonId` alone it returns a requested filtered node and immediate children in InterPro order, preserving zero counts and omitting unknown ones. `proteomes` counts the whole taxon. Reuse a child's `taxId` to walk the tree or narrow protein discovery. A missing or mismatched filtered node triggers entry and taxon checks. A verified pair returns the requested identity and a notice without counts or children.
 
-Entry and taxonomy searches preserve literal hits and try one alternate spelling only on a definitive first-page miss. Bind cursors to the applied spelling. Verify selectors on empty first pages for `integratedInto` and architecture searches. Existence checks finish at 200 headers. Read the full taxon detail to recover an identity.
+Database slugs, entry types, ranks, experiment methods and GO fields accept mixed case. Keep chain identifiers case-sensitive. Bare UniProt names resolve before cursor validation. Both maps bind active signature filters to the cursor. Structure maps and entry-target structure lists omit chain sequences unless `includeSequence` is true. Protein discovery can request `extra_fields.ida` with `includeArchitecture`. Neither projection changes cursor scope.
+
+Use the fixed EBI Search interpro7 path for `keywords`, with literal words and database/type facets. Entry detail pages `linkedRecords` independently of overlap pages and reports entry and description AI reviews separately.
+
+Entry and taxonomy `query` searches preserve literal hits and try one alternate spelling only on a definitive first-page miss. Bind cursors to the applied spelling. Verify selectors on empty first pages for `integratedInto` and architecture searches. Existence checks finish at 200 headers. Read the full taxon detail to recover an identity.
 
 `interpro_list_reference` optionally includes the release source map after the API root confirms the selected version in both header and body. That read takes at most five seconds within the same 50-second call.
 

@@ -1,6 +1,6 @@
 # interpro-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 01:51:49
+Generated on: 2026-12-29 04:06:16
 
 ```text
 interpro-mcp-server/
@@ -136,7 +136,6 @@ interpro-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -168,14 +167,19 @@ interpro-mcp-server/
 │   │   ├── interpro/
 │   │   │   ├── cursors.ts
 │   │   │   ├── description-text.ts
+│   │   │   ├── entry-provenance.ts
 │   │   │   ├── fold-query.ts
 │   │   │   ├── format.ts
 │   │   │   ├── http-adapter.ts
 │   │   │   ├── interpro-service.ts
+│   │   │   ├── keyword-search.ts
+│   │   │   ├── linked-records.ts
+│   │   │   ├── match-filters.ts
 │   │   │   ├── ranked-taxa.ts
 │   │   │   ├── reference.ts
 │   │   │   ├── relationships.ts
 │   │   │   ├── release-sources.ts
+│   │   │   ├── resolve-protein.ts
 │   │   │   ├── routing.ts
 │   │   │   ├── schemas.ts
 │   │   │   ├── structure-schemas.ts
@@ -214,6 +218,7 @@ interpro-mcp-server/
 │       ├── interpro-entries.test.ts
 │       ├── interpro-entry-taxonomy.test.ts
 │       ├── interpro-find-structures.test.ts
+│       ├── interpro-inputs.test.ts
 │       ├── interpro-list-reference.tool.test.ts
 │       ├── interpro-proteins.test.ts
 │       ├── interpro-sequence-scan.test.ts
